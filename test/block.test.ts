@@ -133,9 +133,41 @@ describe("tool texts", () => {
     }
   })
 
-  test("an index of only flagged titles behaves as empty", () => {
+  test("an index of only flagged titles shows no title, only the held-back line", () => {
     const all = { global: [{ title: "x", updatedAt: 1, flagged: true }], project: [] }
-    expect(build("full", all, storage).index).toBe(`${FULL.guidance(storage)}\n\n${FULL.empty}`)
-    expect(build("compact", all, storage).index).toBe(COMPACT.empty)
+    const line = "1 memory note is held back because it reads as instructions; see the server log."
+    expect(build("full", all, storage).index).toBe(`${FULL.guidance(storage)}\n\n${FULL.empty}\n\n${line}`)
+    expect(build("compact", all, storage).index).toBe(`${COMPACT.empty}\n\n${line}`)
+  })
+
+  test("held-back line after the titles, naming the tool's list action", () => {
+    for (const style of ["full", "compact"] as const) {
+      const text = build(style, index, storage, undefined, "notes").index!
+      expect(text.endsWith("2 memory notes are held back because they read as instructions; `notes` list marks them flagged.")).toBe(true)
+      expect(text.indexOf("Good one")).toBeLessThan(text.indexOf("held back"))
+    }
+  })
+
+  test("held-back line without the tool points at the server log; singular wording", () => {
+    for (const style of ["full", "compact"] as const) {
+      const text = build(style, index, storage).index!
+      expect(text.endsWith("2 memory notes are held back because they read as instructions; see the server log.")).toBe(true)
+      const one = build(style, { global: [{ title: "Good", updatedAt: 1 }], project: [{ title: "Bad", updatedAt: 1, flagged: true }] }, storage, undefined, "memory").index!
+      expect(one.endsWith("1 memory note is held back because it reads as instructions; `memory` list marks it flagged.")).toBe(true)
+    }
+  })
+
+  test("no held-back line when nothing is flagged; the line fits inside the limit", () => {
+    for (const style of ["full", "compact"] as const) {
+      const clean = { global: [{ title: "Good", updatedAt: 1 }], project: [] }
+      expect(build(style, clean, storage, undefined, "memory").index).not.toContain("held back")
+      const many = {
+        global: Array.from({ length: 400 }, (_, i) => ({ title: `User note number ${i}`, updatedAt: 1000 - i })),
+        project: [{ title: "Bad", updatedAt: 1, flagged: true }],
+      }
+      const text = build(style, many, storage, 3000, "memory").index!
+      expect(text.length).toBeLessThanOrEqual(3000)
+      expect(text).toContain("1 memory note is held back")
+    }
   })
 })

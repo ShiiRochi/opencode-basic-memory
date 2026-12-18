@@ -68,17 +68,18 @@ export class FileTitles {
           continue
         }
         if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue
+        const memoryId = path.relative(root, file).split(path.sep).join("/").replace(/\.md$/i, "")
         const info = await stat(file)
         const cached = this.files.get(file)
         if (cached && cached.mtimeMs === info.mtimeMs) {
-          found.push({ title: cached.title, updatedAt: info.mtimeMs, flagged: cached.flagged })
+          found.push({ title: cached.title, memoryId, updatedAt: info.mtimeMs, flagged: cached.flagged })
           continue
         }
         const text = await readFile(file, "utf8")
         const title = frontmatterTitle(text.slice(0, 8192)) ?? entry.name.replace(/\.md$/i, "")
         const flagged = isFlagged(parseNote(text).title ?? title, parseNote(text).body)
         this.files.set(file, { mtimeMs: info.mtimeMs, title, flagged })
-        found.push({ title, updatedAt: info.mtimeMs, flagged })
+        found.push({ title, memoryId, updatedAt: info.mtimeMs, flagged })
       }
     }
     await walk(root)
@@ -153,13 +154,21 @@ export async function cliTitles(
   folder: string,
   exec: Run = defaultRun,
 ): Promise<MemoryTitle[]> {
-  return (await cliNotes(options, project, folder, exec)).map((note) => ({ title: note.title, updatedAt: note.updatedAt, flagged: isFlagged(note.title, "") }))
+  const prefix = folder + "/"
+  return (await cliNotes(options, project, folder, exec)).map((note) => ({
+    title: note.title,
+    ...(note.filePath.startsWith(prefix) ? { memoryId: note.filePath.slice(prefix.length).replace(/\.md$/i, "") } : {}),
+    updatedAt: note.updatedAt,
+    flagged: isFlagged(note.title, ""),
+  }))
 }
 
 /** Keeps CLI results for `ttl` and refreshes them in the background, so a prompt waits for the CLI only once. */
 export class StaleCache<T> {
   private readonly entries = new Map<string, { at: number; value: T; pending?: Promise<T> }>()
   private readonly first = new Map<string, Promise<T>>()
+  // Bumped by `invalidate`; a load that started before it must not store its (older) result.
+  private generation = 0
 
   constructor(
     private readonly ttl: number,
@@ -170,9 +179,11 @@ export class StaleCache<T> {
     const entry = this.entries.get(key)
     if (entry) {
       if (this.now() - entry.at >= this.ttl && !entry.pending) {
+        const generation = this.generation
         entry.pending = load()
           .then((value) => {
-            this.entries.set(key, { at: this.now(), value })
+            if (generation === this.generation) this.entries.set(key, { at: this.now(), value })
+            else entry.pending = undefined
             return value
           })
           .catch((error) => {
@@ -185,17 +196,22 @@ export class StaleCache<T> {
     }
     const waiting = this.first.get(key)
     if (waiting) return waiting
+    const generation = this.generation
     const loading = load()
       .then((value) => {
-        this.entries.set(key, { at: this.now(), value })
+        if (generation === this.generation) this.entries.set(key, { at: this.now(), value })
         return value
       })
-      .finally(() => this.first.delete(key))
+      .finally(() => {
+        if (this.first.get(key) === loading) this.first.delete(key)
+      })
     this.first.set(key, loading)
     return loading
   }
 
   invalidate() {
     this.entries.clear()
+    this.first.clear()
+    this.generation += 1
   }
 }

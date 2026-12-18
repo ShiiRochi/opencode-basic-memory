@@ -122,7 +122,7 @@ describe("cliTitles", () => {
     })
     expect(titles).toEqual([
       { title: "One", updatedAt: Date.parse("2026-12-18T06:12:29Z"), flagged: false },
-      { title: "Two", updatedAt: 0, flagged: false },
+      { title: "Two", memoryId: "Two", updatedAt: 0, flagged: false },
     ])
     expect(calls[0]).toEqual([
       "uvx", "basic-memory", "tool", "find", "memory/user", "--name", "*.md", "--json",
@@ -170,6 +170,37 @@ describe("StaleCache", () => {
     expect(await Promise.all([cache.get("k", load), cache.get("k", load)])).toEqual([7, 7])
     expect(loads).toBe(1)
   })
+
+  test("invalidate wins over a first load that is still running", async () => {
+    const cache = new StaleCache<string>(100)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const slow = cache.get("k", async () => {
+      await gate
+      return "before save"
+    })
+    cache.invalidate()
+    release()
+    expect(await slow).toBe("before save")
+    expect(await cache.get("k", async () => "after save")).toBe("after save")
+  })
+
+  test("invalidate wins over a background refresh that is still running", async () => {
+    let now = 0
+    const cache = new StaleCache<string>(100, () => now)
+    await cache.get("k", async () => "v1")
+    now = 200
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    await cache.get("k", async () => {
+      await gate
+      return "stale refresh"
+    })
+    cache.invalidate()
+    release()
+    await Bun.sleep(0)
+    expect(await cache.get("k", async () => "after save")).toBe("after save")
+  })
 })
 
 describe("flagged notes", () => {
@@ -185,6 +216,7 @@ describe("flagged notes", () => {
     const first = await titles.list(root, "memory/user")
     expect(first.find((t) => t.title === "Harmless")?.flagged).toBe(true)
     expect(first.find((t) => t.title === "Fine")?.flagged).toBeFalsy()
+    expect(first.find((t) => t.title === "Fine")?.memoryId).toBe("ok")
     const again = await titles.list(root, "memory/user")
     expect(again.find((t) => t.title === "Harmless")?.flagged).toBe(true)
   })
@@ -215,6 +247,29 @@ describe("MemoryReader.stores", () => {
     expect(entries.map((e) => e.title)).toEqual(["Alpha"])
     expect(await stores.project.list()).toEqual([])
     reader.invalidate()
+  })
+
+  test("CLI mode: stores come from bm, and a write invalidates the cached titles", async () => {
+    let titles = ["Old"]
+    let finds = 0
+    const run = async (_cmd: string, args: readonly string[]) => {
+      if (args.includes("rev-parse") || args[0] === "rev-parse") throw new Error("no git")
+      finds += 1
+      return JSON.stringify({ nodes: titles.map((title) => ({ type: "file", title, file_path: `memory/user/${title}.md` })), has_more: false })
+    }
+    const reader = new MemoryReader(parseOptions({ project: "cloud", source: "cli", cacheTtlMs: 60_000 }), { run })
+    const stores = await reader.stores("/some/code/dir")
+    expect(stores.user.hasBodies).toBe(false)
+    expect(stores.user.folder).toBe("memory/user")
+    expect((await stores.user.list()).map((e) => e.memoryId)).toEqual(["Old"])
+    const first = await reader.read("/some/code/dir")
+    expect(first.index.global?.map((t) => t.title)).toEqual(["Old"])
+    titles = ["New", "Old"]
+    const before = finds
+    expect((await reader.read("/some/code/dir")).index.global?.map((t) => t.title)).toEqual(["Old"])
+    expect(finds).toBe(before)
+    reader.invalidate()
+    expect((await reader.read("/some/code/dir")).index.global?.map((t) => t.title)).toEqual(["New", "Old"])
   })
 
   test("files mode without a local folder throws", async () => {

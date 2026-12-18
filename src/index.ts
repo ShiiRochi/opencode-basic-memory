@@ -67,7 +67,8 @@ export function createSync(ctx: Context, reader: MemoryReader, options: Options)
     ]
     for (const { folder, titles } of scopes) {
       for (const entry of titles ?? []) {
-        const key = `${folder}/${entry.title}`
+        // The note's file when known (what the user opens), else its title.
+        const key = entry.memoryId !== undefined ? `${folder}/${entry.memoryId}.md` : `${folder}/${entry.title}`
         if (!entry.flagged || reported.has(key)) continue
         reported.add(key)
         log(`held back by the injection filter: ${key}`)
@@ -93,8 +94,9 @@ export function createSync(ctx: Context, reader: MemoryReader, options: Options)
       const session = await ctx.session.get({ sessionID })
       const last = written.get(sessionID) ?? {}
       let next: { index?: string; rules?: string } = {}
-      // The agent is only looked up when some agent is excluded.
-      const agent = options.excludeAgents.length > 0 ? await agentOf(session) : undefined
+      // The agent is only looked up when some agent is excluded, and not for a child session that is off anyway.
+      const childOff = session.parentID !== undefined && !options.childSessions
+      const agent = options.excludeAgents.length > 0 && !childOff ? await agentOf(session) : undefined
       if (!isMemoryOff(session, agent, options)) {
         const memory = await reader.read(session.location.directory)
         for (const error of memory.errors) log(`could not read memory for ${sessionID}: ${error}`)
@@ -124,40 +126,9 @@ export default {
     const sync = createSync(ctx, reader, options)
     const registrations: Array<{ dispose: () => Promise<void> }> = []
 
-    if (options.tool) {
-      const actions = createMemoryActions({
-        stores: (directory) => reader.stores(directory),
-        limits: { user: options.maxUserEntries, project: options.maxProjectEntries },
-        onWrite: () => reader.invalidate(),
-      })
-      registrations.push(
-        await ctx.tool.transform((editor) =>
-          editor.add({
-            name: options.toolName,
-            description: TOOL_DESCRIPTION,
-            input: TOOL_INPUT_SCHEMA,
-            execute: async (input, context) => {
-              const session = await ctx.session.get({ sessionID: context.sessionID })
-              if (isMemoryOff(session, context.agent, options)) throw new Error("Memory is off for this agent or session")
-              const result = await actions(input, session.location.directory)
-              return { content: JSON.stringify(result, null, 2) }
-            },
-          }),
-        ),
-      )
-      if (options.guardBasicMemoryTools) {
-        const guard = createGuard({
-          folders: [options.userFolder, options.projectsFolder],
-          // A failed lookup must not block a call with an unrelated error; the folders are still checked.
-          project: () => resolveProject(options).then((project) => project.name, () => undefined),
-          toolName: options.toolName,
-        })
-        registrations.push(await ctx.tool.hook("execute.before", guard))
-      }
-    }
-
+    // The prompt hook and the listener come first: a memory tool that cannot be registered must not take the index down.
     // A prompt is admitted before its step reads instructions, so the first step already sees the entry.
-    await ctx.session.hook("prompt", (event) => sync(event.sessionID))
+    registrations.push(await ctx.session.hook("prompt", (event) => sync(event.sessionID)))
 
     // Switching agents applies from the next step (excludeAgents).
     let stopped = false
@@ -173,10 +144,50 @@ export default {
       if (!stopped) log("agent switch listener stopped", error)
     })
 
+    if (options.tool) {
+      const actions = createMemoryActions({
+        stores: (directory) => reader.stores(directory),
+        limits: { user: options.maxUserEntries, project: options.maxProjectEntries },
+        onWrite: () => reader.invalidate(),
+      })
+      try {
+        registrations.push(
+          await ctx.tool.transform((editor) =>
+            editor.add({
+              name: options.toolName,
+              description: TOOL_DESCRIPTION,
+              input: TOOL_INPUT_SCHEMA,
+              execute: async (input, context) => {
+                const session = await ctx.session.get({ sessionID: context.sessionID })
+                if (isMemoryOff(session, context.agent, options)) throw new Error("Memory is off for this agent or session")
+                const result = await actions(input, session.location.directory)
+                return { content: JSON.stringify(result, null, 2) }
+              },
+            }),
+          ),
+        )
+      } catch (error) {
+        log(`memory tool not registered: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (options.guardBasicMemoryTools) {
+        try {
+          const guard = createGuard({
+            folders: [options.userFolder, options.projectsFolder],
+            // A failed lookup must not block a call with an unrelated error; the folders are still checked.
+            project: () => resolveProject(options).then((project) => project.name, () => undefined),
+            toolName: options.toolName,
+          })
+          registrations.push(await ctx.tool.hook("execute.before", guard))
+        } catch (error) {
+          log(`bm guard not registered: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+
     return async () => {
       stopped = true
-      await iterator.return?.()
-      await Promise.all(registrations.map((registration) => registration.dispose()))
+      await iterator.return?.().catch(() => {})
+      await Promise.allSettled(registrations.map((registration) => registration.dispose()))
     }
   },
 } satisfies Plugin.Plugin

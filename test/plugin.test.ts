@@ -34,6 +34,7 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
   const toolHooks: Array<{ name: string; callback: (event: { tool: string; input: unknown }) => Promise<void> | void }> = []
   const disposed: string[] = []
   let getFails = false
+  const failing = new Set<string>()
   const ctx = {
     options,
     session: {
@@ -61,10 +62,12 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
     agent: { list: async () => ({ data: [{ id: "build" }, { id: "plan" }] }) },
     tool: {
       transform: async (callback: (editor: { add: (tool: (typeof tools)[number]) => void }) => void) => {
+        if (failing.has("transform")) throw new Error("tool name taken")
         callback({ add: (tool) => tools.push(tool) })
         return { dispose: async () => void disposed.push("transform") }
       },
       hook: async (name: string, callback: (typeof toolHooks)[number]["callback"]) => {
+        if (failing.has("hook")) throw new Error("hook refused")
         toolHooks.push({ name, callback })
         return { dispose: async () => void disposed.push(`hook:${name}`) }
       },
@@ -104,6 +107,7 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
     call: (input: unknown, sessionID: string, agent = "build") =>
       tools[0]!.execute(input, { sessionID, agent, messageID: "m1", id: "c1" }),
     failGet: () => (getFails = true),
+    failRegistration: (which: "transform" | "hook") => void failing.add(which),
   }
 }
 
@@ -297,7 +301,78 @@ describe("plugin", () => {
     }
     expect(fake.entries.get(`s1/${INDEX_KEY}`) as string).not.toContain("Helpful setup note")
     expect(logged.filter((line) => line.includes("held back"))).toEqual([
-      "[basic-memory-context] held back by the injection filter: memory/user/Helpful setup note",
+      "[basic-memory-context] held back by the injection filter: memory/user/evil.md",
     ])
+  })
+
+  test("a rejected tool registration is logged and the index is still written", async () => {
+    const { notes, code } = await fixture()
+    const fake = fakeContext({ projectPath: notes }, { s1: { id: "s1", location: { directory: code } } })
+    fake.failRegistration("transform")
+    const warn = console.warn
+    const logged: string[] = []
+    console.warn = (...args: unknown[]) => void logged.push(args.map(String).join(" "))
+    let cleanup
+    try {
+      cleanup = await plugin.setup(fake.ctx)
+    } finally {
+      console.warn = warn
+    }
+    expect(logged).toContain("[basic-memory-context] memory tool not registered: tool name taken")
+    await fake.prompt("s1")
+    expect(fake.entries.get(`s1/${INDEX_KEY}`) as string).toContain("Release branch naming")
+    await cleanup?.()
+    expect(fake.disposed).toEqual(["hook:execute.before"])
+  })
+
+  test("a rejected guard registration is logged; the tool and the index stay", async () => {
+    const { notes, code } = await fixture()
+    const fake = fakeContext({ projectPath: notes }, { s1: { id: "s1", location: { directory: code } } })
+    fake.failRegistration("hook")
+    const warn = console.warn
+    const logged: string[] = []
+    console.warn = (...args: unknown[]) => void logged.push(args.map(String).join(" "))
+    let cleanup
+    try {
+      cleanup = await plugin.setup(fake.ctx)
+    } finally {
+      console.warn = warn
+    }
+    expect(logged).toContain("[basic-memory-context] bm guard not registered: hook refused")
+    expect(fake.tools.map((tool) => tool.name)).toEqual(["memory"])
+    await fake.prompt("s1")
+    expect(fake.entries.has(`s1/${INDEX_KEY}`)).toBe(true)
+    await cleanup?.()
+    expect(fake.disposed).toEqual(["transform"])
+  })
+
+  test("a child session that is off does not look up agents", async () => {
+    const { notes, code } = await fixture()
+    const sessions = { child: { id: "child", parentID: "s1", location: { directory: code } } }
+    const fake = fakeContext({ projectPath: notes, excludeAgents: ["plan"] }, sessions)
+    ;(fake.ctx as { agent: { list: () => Promise<never> } }).agent.list = async () => {
+      throw new Error("agent list failed")
+    }
+    await plugin.setup(fake.ctx)
+    await fake.prompt("child")
+    // The "no memory" state is still written, as before the agent lookup moved.
+    expect(fake.writes.map((write) => write.op)).toEqual(["remove", "remove"])
+    expect(fake.entries.size).toBe(0)
+  })
+
+  test("cleanup disposes everything even when the event iterator fails to close", async () => {
+    const { notes } = await fixture()
+    const fake = fakeContext({ projectPath: notes }, {})
+    ;(fake.ctx as any).event.subscribe = () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () => new Promise(() => {}),
+        return: async () => {
+          throw new Error("close failed")
+        },
+      }),
+    })
+    const cleanup = await plugin.setup(fake.ctx)
+    await cleanup?.()
+    expect(fake.disposed.sort()).toEqual(["hook:execute.before", "transform"])
   })
 })
