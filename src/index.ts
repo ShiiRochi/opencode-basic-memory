@@ -1,7 +1,11 @@
 import type { Plugin } from "@opencode/plugin"
-import { build } from "./block.ts"
+import { createMemoryActions } from "./actions.ts"
+import { build, type MemoryIndex } from "./block.ts"
+import { createGuard } from "./guard.ts"
 import { MemoryReader } from "./memory.ts"
-import { parseOptions } from "./options.ts"
+import { parseOptions, type Options } from "./options.ts"
+import { resolveProject } from "./source.ts"
+import type { StorageInfo } from "./texts.ts"
 
 /** Entry with the index (and, in the "full" style, the rules too). Rendered as `<context key="basic-memory">`. */
 export const INDEX_KEY = "basic-memory"
@@ -14,9 +18,62 @@ type SessionID = Parameters<Context["session"]["get"]>[0]["sessionID"]
 const log = (message: string, detail?: unknown) =>
   console.warn(`[basic-memory-context] ${message}`, ...(detail === undefined ? [] : [detail]))
 
-export function createSync(ctx: Context, reader: MemoryReader, options: ReturnType<typeof parseOptions>) {
+/** Adapted from OpenChamber's MEMORY_TOOL_DESCRIPTION (MIT, (c) Bohdan Triapitsyn). */
+export const TOOL_DESCRIPTION = `Memory that persists across sessions, kept in Basic Memory. One fact per entry, under a title that names what it holds, so the session index tells when to read it: "PR lists: one or two sentences per PR", not "Reporting preferences". Save what code and docs do not show: the user's corrections and preferences, people and private context, a hard-won pointer; a project's decisions, rejected alternatives and deliberate "leave this as it is" only when it keeps no agent docs to put them in. Never one-off task state, secrets or credentials, or what the user asked you not to keep; what the user explicitly asks you to remember, save. Project scope holds what concerns this project, user scope what concerns the user in every project.
+
+Actions:
+- read: full text of one memory; requires title or memoryId
+- list: titles, when the session index is missing, stale or cut short
+- save: requires title, body, scope. Saving the same thing updates it; memoryId rewrites that entry, to correct one or merge several into it
+- delete: for a memory that turned out wrong or obsolete; requires memoryId and scope`
+
+export const TOOL_INPUT_SCHEMA = {
+  type: "object",
+  properties: {
+    action: { type: "string", enum: ["list", "read", "save", "delete"], description: "Required" },
+    scope: {
+      type: "string",
+      enum: ["user", "project", "global"],
+      description:
+        "user: about the user, every project. project: this codebase. Required for save and delete; read and list search both when omitted. global means user",
+    },
+    title: {
+      type: "string",
+      description: "As the session index spells it; prefer it over memoryId on read. On save: at most 60 characters, no date",
+    },
+    body: { type: "string", description: "On save: at most 2000 characters" },
+    type: { type: "string", enum: ["fact", "preference", "reference"], description: "On save; default fact" },
+    memoryId: { type: "string", description: "From list or save. On save rewrites that entry; required for delete" },
+  },
+  required: ["action"],
+}
+
+/** Sessions that get no memory context, and may not use the tool: child sessions unless allowed, and excluded agents. */
+export function isMemoryOff(session: { parentID?: string }, agent: string | undefined, options: Options): boolean {
+  if (session.parentID !== undefined && !options.childSessions) return true
+  return options.excludeAgents.length > 0 && options.excludeAgents.includes(agent ?? "")
+}
+
+export function createSync(ctx: Context, reader: MemoryReader, options: Options) {
   // What this plugin last wrote per session, so an unchanged index is not written again.
   const written = new Map<string, { index?: string; rules?: string }>()
+  // Flagged notes already logged, so each one is reported once.
+  const reported = new Set<string>()
+
+  const reportFlagged = (index: MemoryIndex, storage: StorageInfo) => {
+    const scopes = [
+      { folder: storage.userFolder, titles: index.global },
+      { folder: storage.projectFolder, titles: index.project },
+    ]
+    for (const { folder, titles } of scopes) {
+      for (const entry of titles ?? []) {
+        const key = `${folder}/${entry.title}`
+        if (!entry.flagged || reported.has(key)) continue
+        reported.add(key)
+        log(`held back by the injection filter: ${key}`)
+      }
+    }
+  }
 
   const write = async (sessionID: SessionID, key: string, value: string | undefined, last: string | undefined, known: boolean) => {
     if (known && value === last) return
@@ -36,15 +93,15 @@ export function createSync(ctx: Context, reader: MemoryReader, options: ReturnTy
       const session = await ctx.session.get({ sessionID })
       const last = written.get(sessionID) ?? {}
       let next: { index?: string; rules?: string } = {}
-      const skip =
-        (session.parentID !== undefined && !options.childSessions) ||
-        (options.excludeAgents.length > 0 && options.excludeAgents.includes((await agentOf(session)) ?? ""))
-      if (!skip) {
+      // The agent is only looked up when some agent is excluded.
+      const agent = options.excludeAgents.length > 0 ? await agentOf(session) : undefined
+      if (!isMemoryOff(session, agent, options)) {
         const memory = await reader.read(session.location.directory)
         for (const error of memory.errors) log(`could not read memory for ${sessionID}: ${error}`)
         // Nothing could be read at all: leave whatever the session already has.
         if (memory.index.global === null && memory.index.project === null) return
-        const entries = build(options.style, memory.index, memory.storage, options.maxLength)
+        reportFlagged(memory.index, memory.storage)
+        const entries = build(options.style, memory.index, memory.storage, options.maxLength, options.tool ? options.toolName : undefined)
         next = { index: entries.index, rules: entries.rules }
       }
       // A fresh plugin knows nothing it wrote before, so it writes once per session; OpenCode ignores an unchanged value.
@@ -65,6 +122,39 @@ export default {
     const options = parseOptions(ctx.options as Readonly<Record<string, unknown>>)
     const reader = new MemoryReader(options)
     const sync = createSync(ctx, reader, options)
+    const registrations: Array<{ dispose: () => Promise<void> }> = []
+
+    if (options.tool) {
+      const actions = createMemoryActions({
+        stores: (directory) => reader.stores(directory),
+        limits: { user: options.maxUserEntries, project: options.maxProjectEntries },
+        onWrite: () => reader.invalidate(),
+      })
+      registrations.push(
+        await ctx.tool.transform((editor) =>
+          editor.add({
+            name: options.toolName,
+            description: TOOL_DESCRIPTION,
+            input: TOOL_INPUT_SCHEMA,
+            execute: async (input, context) => {
+              const session = await ctx.session.get({ sessionID: context.sessionID })
+              if (isMemoryOff(session, context.agent, options)) throw new Error("Memory is off for this agent or session")
+              const result = await actions(input, session.location.directory)
+              return { content: JSON.stringify(result, null, 2) }
+            },
+          }),
+        ),
+      )
+      if (options.guardBasicMemoryTools) {
+        const guard = createGuard({
+          folders: [options.userFolder, options.projectsFolder],
+          // A failed lookup must not block a call with an unrelated error; the folders are still checked.
+          project: () => resolveProject(options).then((project) => project.name, () => undefined),
+          toolName: options.toolName,
+        })
+        registrations.push(await ctx.tool.hook("execute.before", guard))
+      }
+    }
 
     // A prompt is admitted before its step reads instructions, so the first step already sees the entry.
     await ctx.session.hook("prompt", (event) => sync(event.sessionID))
@@ -86,6 +176,7 @@ export default {
     return async () => {
       stopped = true
       await iterator.return?.()
+      await Promise.all(registrations.map((registration) => registration.dispose()))
     }
   },
 } satisfies Plugin.Plugin
