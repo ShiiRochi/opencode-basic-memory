@@ -18,17 +18,20 @@ const entry = (over: Partial<MemoryEntry> = {}): MemoryEntry => ({
 interface Fake {
   store: ScopeStore
   peak: () => number
+  reads: () => string[]
 }
 
 function fake(entries: MemoryEntry[], hasBodies = true, missingIds: string[] = []): Fake {
   let inFlight = 0
   let peak = 0
+  const readIds: string[] = []
   const store = {
     key: "k",
     hasBodies,
     folder: "f",
     list: async () => (hasBodies ? entries : entries.map((e) => ({ ...e, body: "" }))),
     read: async (id: string) => {
+      readIds.push(id)
       inFlight++
       peak = Math.max(peak, inFlight)
       await new Promise((r) => setTimeout(r, 5))
@@ -36,7 +39,7 @@ function fake(entries: MemoryEntry[], hasBodies = true, missingIds: string[] = [
       return missingIds.includes(id) ? undefined : entries.find((e) => e.memoryId === id)
     },
   } as unknown as ScopeStore
-  return { store, peak: () => peak }
+  return { store, peak: () => peak, reads: () => readIds }
 }
 
 function setup(user: Fake, project: Fake, over: Partial<CommandDeps> = {}) {
@@ -166,8 +169,98 @@ test("to-docs with a flagged entry named refuses with the held-back list", async
   expect(sent).toHaveLength(0)
 })
 
-test("to-docs with no unflagged project entries refuses", async () => {
-  const { toDocs, sent } = setup(fake([entry()]), fake([entry({ flagged: true })]))
+test("to-docs with no names and every project entry flagged refuses with the held-back list", async () => {
+  const p = [entry({ memoryId: "p1", title: "Bad", flagged: true }), entry({ memoryId: "p2", title: "Worse", flagged: true })]
+  const { toDocs, sent } = setup(fake([entry()]), fake(p))
+  await expect(run(toDocs)).rejects.toThrow("Held back by the injection filter, check these first: Bad, Worse")
+  expect(sent).toHaveLength(0)
+})
+
+test("to-docs with an empty project scope refuses with nothing to move", async () => {
+  const { toDocs, sent } = setup(fake([entry()]), fake([]))
   await expect(run(toDocs)).rejects.toThrow("No project memory to move")
   expect(sent).toHaveLength(0)
+})
+
+test("to-docs names that share a title refuse; a memoryId is never ambiguous", async () => {
+  const p = [entry({ memoryId: "p1", title: "Same" }), entry({ memoryId: "p2", title: "same" }), entry({ memoryId: "p3", title: "Other" })]
+  const { toDocs, sent } = setup(fake([]), fake(p))
+  await expect(run(toDocs, "Same, Other")).rejects.toThrow(
+    "Several project entries share the title: Same; name them by memoryId",
+  )
+  expect(sent).toHaveLength(0)
+  await run(toDocs, "p2")
+  expect(sent[0]?.text).toContain("same")
+})
+
+test("refusal precedence: held-back, then missing, then ambiguous", async () => {
+  const p = [
+    entry({ memoryId: "p1", title: "Bad", flagged: true }),
+    entry({ memoryId: "p2", title: "Dup" }),
+    entry({ memoryId: "p3", title: "dup" }),
+  ]
+  const { toDocs } = setup(fake([]), fake(p))
+  await expect(run(toDocs, "Bad, Dup, nope")).rejects.toThrow("Held back by the injection filter")
+  await expect(run(toDocs, "Dup, nope")).rejects.toThrow("No project memory matches: nope")
+  await expect(run(toDocs, "Dup")).rejects.toThrow("Several project entries share the title: Dup")
+})
+
+test("tidy over two CLI scopes keeps at most 4 reads in flight in total", async () => {
+  const mk = (p: string) => Array.from({ length: 10 }, (_, i) => entry({ memoryId: `${p}${i}`, title: `${p}${i}` }))
+  const user = fake(mk("u"), false)
+  const project = fake(mk("p"), false)
+  let inFlight = 0
+  let peak = 0
+  for (const f of [user, project]) {
+    const read = f.store.read.bind(f.store)
+    f.store.read = async (id: string) => {
+      inFlight++
+      peak = Math.max(peak, inFlight)
+      try {
+        return await read(id)
+      } finally {
+        inFlight--
+      }
+    }
+  }
+  const { tidy, sent } = setup(user, project)
+  await run(tidy)
+  expect(sent).toHaveLength(1)
+  expect(peak).toBeGreaterThan(1)
+  expect(peak).toBeLessThanOrEqual(4)
+})
+
+test("CLI mode: a failed read stops new reads", async () => {
+  const entries = Array.from({ length: 40 }, (_, i) => entry({ memoryId: `e${i}`, title: `T${i}` }))
+  const f = fake(entries, false, ["e0"])
+  const { tidy } = setup(fake([]), f)
+  await expect(run(tidy)).rejects.toThrow("Stored memory could not be read; try again")
+  await new Promise((r) => setTimeout(r, 50))
+  expect(f.reads().length).toBeLessThanOrEqual(4)
+})
+
+test("CLI mode: to-docs naming one entry reads only that entry", async () => {
+  const entries = Array.from({ length: 40 }, (_, i) => entry({ memoryId: `e${i}`, title: `T${i}` }))
+  const f = fake(entries, false)
+  const { toDocs, sent } = setup(fake([]), f)
+  await run(toDocs, "/memory-to-docs T7")
+  expect(f.reads()).toEqual(["e7"])
+  expect(sent).toHaveLength(1)
+})
+
+test("CLI mode: to-docs without names reads unflagged entries only", async () => {
+  const entries = [entry({ memoryId: "a", title: "A" }), entry({ memoryId: "b", title: "B", flagged: true })]
+  const f = fake(entries, false)
+  const { toDocs } = setup(fake([]), f)
+  await run(toDocs)
+  expect(f.reads()).toEqual(["a"])
+})
+
+test("an unreadable note is logged with its id; the refusal text stays", async () => {
+  const logged: string[] = []
+  const entries = [entry({ memoryId: "bad-id", title: "T" })]
+  const { tidy } = setup(fake([]), fake(entries, false, ["bad-id"]), { log: (m) => void logged.push(m) })
+  await expect(run(tidy)).rejects.toThrow("Stored memory could not be read; try again")
+  expect(logged).toHaveLength(1)
+  expect(logged[0]).toContain("bad-id")
 })

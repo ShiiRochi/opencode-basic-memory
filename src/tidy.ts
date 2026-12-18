@@ -92,15 +92,22 @@ export function parseNames(text: string, command: string): string[] {
     .filter((s) => s !== "")
 }
 
-export function pickEntries(entries: MemoryEntry[], names: string[]): { found: MemoryEntry[]; missing: string[] } {
+/** Each name is a memoryId (never ambiguous) or a title, case-insensitive; a title shared by several entries is ambiguous. */
+export function pickEntries(
+  entries: MemoryEntry[],
+  names: string[],
+): { found: MemoryEntry[]; missing: string[]; ambiguous: string[] } {
   const found: MemoryEntry[] = []
   const missing: string[] = []
+  const ambiguous: string[] = []
   for (const name of names) {
     const wanted = name.trim().toLowerCase()
-    const hit =
-      entries.find((e) => e.memoryId === name) ?? entries.find((e) => e.title.trim().toLowerCase() === wanted)
-    if (!hit) missing.push(name)
+    const byId = entries.find((e) => e.memoryId === name)
+    const byTitle = byId ? [] : entries.filter((e) => e.title.trim().toLowerCase() === wanted)
+    const hit = byId ?? (byTitle.length === 1 ? byTitle[0] : undefined)
+    if (byTitle.length > 1) ambiguous.push(name)
+    else if (!hit) missing.push(name)
     else if (!found.includes(hit)) found.push(hit)
   }
-  return { found, missing }
+  return { found, missing, ambiguous }
 }

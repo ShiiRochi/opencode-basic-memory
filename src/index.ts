@@ -158,6 +158,7 @@ export default {
         limits: { user: options.maxUserEntries, project: options.maxProjectEntries },
         onWrite: () => reader.invalidate(),
       })
+      let toolRegistered = false
       try {
         registrations.push(
           await ctx.tool.transform((editor) =>
@@ -174,33 +175,38 @@ export default {
             }),
           ),
         )
+        toolRegistered = true
       } catch (error) {
         log(`memory tool not registered: ${error instanceof Error ? error.message : String(error)}`)
       }
-      try {
-        const commands = createMemoryCommands({
-          toolName: options.toolName,
-          maxLength: options.maxLength,
-          session: (sessionID) => ctx.session.get({ sessionID: sessionID as SessionID }),
-          memoryOff: (session) => memoryOffFor(ctx, options, session),
-          stores: (directory) => reader.stores(directory),
-          send: async ({ sessionID, text, description, delivery }) => {
-            await ctx.session.synthetic({ sessionID: sessionID as SessionID, text, description, delivery })
-          },
-        })
-        registrations.push(
-          await ctx.command.transform((editor) =>
-            commands.forEach((command) =>
-              editor.add({
-                name: command.name,
-                description: command.description,
-                execute: (input) => command.execute({ sessionID: input.sessionID, prompt: input.prompt, delivery: input.delivery }),
-              }),
+      // The commands work through the memory tool: without it they are not offered.
+      if (toolRegistered) {
+        try {
+          const commands = createMemoryCommands({
+            toolName: options.toolName,
+            maxLength: options.maxLength,
+            session: (sessionID) => ctx.session.get({ sessionID: sessionID as SessionID }),
+            memoryOff: (session) => memoryOffFor(ctx, options, session),
+            stores: (directory) => reader.stores(directory),
+            log,
+            send: async ({ sessionID, text, description, delivery }) => {
+              await ctx.session.synthetic({ sessionID: sessionID as SessionID, text, description, delivery })
+            },
+          })
+          registrations.push(
+            await ctx.command.transform((editor) =>
+              commands.forEach((command) =>
+                editor.add({
+                  name: command.name,
+                  description: command.description,
+                  execute: (input) => command.execute({ sessionID: input.sessionID, prompt: input.prompt, delivery: input.delivery }),
+                }),
+              ),
             ),
-          ),
-        )
-      } catch (error) {
-        log(`memory commands not registered: ${error instanceof Error ? error.message : String(error)}`)
+          )
+        } catch (error) {
+          log(`memory commands not registered: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
       if (options.guardBasicMemoryTools) {
         try {

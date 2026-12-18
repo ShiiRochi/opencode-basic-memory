@@ -70,3 +70,12 @@ test("pickEntries matches by id, then by title, in order, deduped", () => {
   expect(r.missing).toEqual(["nope"])
   expect(pickEntries([a, b], ["release-flow", " Release Flow "]).found).toEqual([a])
 })
+
+test("pickEntries reports a title shared by several entries as ambiguous, not found", () => {
+  const a = entry({ memoryId: "a", title: "Same" })
+  const b = entry({ memoryId: "b", title: "same" })
+  const r = pickEntries([a, b], ["SAME", "a", "x"])
+  expect(r.ambiguous).toEqual(["SAME"])
+  expect(r.found).toEqual([a])
+  expect(r.missing).toEqual(["x"])
+})

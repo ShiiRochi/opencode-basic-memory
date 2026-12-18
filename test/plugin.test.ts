@@ -341,8 +341,9 @@ describe("plugin", () => {
     expect(logged).toContain("[basic-memory-context] memory tool not registered: tool name taken")
     await fake.prompt("s1")
     expect(fake.entries.get(`s1/${INDEX_KEY}`) as string).toContain("Release branch naming")
+    expect(fake.commands).toEqual([])
     await cleanup?.()
-    expect(fake.disposed.sort()).toEqual(["command", "hook:execute.before"])
+    expect(fake.disposed.sort()).toEqual(["hook:execute.before"])
   })
 
   test("a rejected guard registration is logged; the tool and the index stay", async () => {
@@ -395,6 +396,7 @@ describe("plugin", () => {
     await cleanup?.()
     expect(fake.disposed.sort()).toEqual(["command", "hook:execute.before", "transform"])
   })
+
   test("default options register both memory commands; memory-tidy sends the entries into the session", async () => {
     const { notes, code } = await fixture()
     const fake = fakeContext({ projectPath: notes }, { s1: { id: "s1", location: { directory: code } } })
@@ -448,5 +450,4 @@ describe("plugin", () => {
     expect(fake.agentListCalls()).toBe(0)
     expect(fake.synthetic).toEqual([])
   })
-
 })

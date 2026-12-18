@@ -26,6 +26,7 @@ export interface CommandDeps {
   readonly session: (sessionID: string) => Promise<CommandSession>
   readonly memoryOff: (session: CommandSession) => Promise<boolean>
   readonly stores: (directory: string) => Promise<MemoryStores>
+  readonly log?: (message: string) => void
   readonly send: (input: {
     sessionID: string
     text: string
@@ -46,22 +47,49 @@ export interface MemoryCommand {
 
 const UNREADABLE = "Stored memory could not be read; try again"
 
-/** All entries of a scope with bodies. In CLI mode bodies are read with at most `concurrency` reads in flight. */
-export async function loadEntries(store: ScopeStore, concurrency = 4): Promise<MemoryEntry[]> {
-  const listed = await store.list()
-  if (store.hasBodies) return listed
-  const result: MemoryEntry[] = new Array(listed.length)
-  let next = 0
-  const worker = async () => {
-    while (next < listed.length) {
-      const i = next++
-      const read = await store.read(listed[i]!.memoryId)
-      if (!read) throw new Error(UNREADABLE)
-      result[i] = read
+/** Reads one entry body at a time per free slot (at most `concurrency` in flight); after one failure nothing new starts. */
+export function createReader(concurrency = 4): (store: ScopeStore, memoryId: string) => Promise<MemoryEntry> {
+  let active = 0
+  let failed = false
+  const waiting: Array<() => void> = []
+  const acquire = async () => {
+    if (active >= concurrency) await new Promise<void>((resolve) => waiting.push(resolve))
+    else active++
+  }
+  const release = () => {
+    const next = waiting.shift()
+    if (next) next()
+    else active--
+  }
+  return async (store, memoryId) => {
+    await acquire()
+    try {
+      if (failed) throw new Error(UNREADABLE)
+      const read = await store.read(memoryId)
+      if (!read) throw new Error(`memory ${memoryId} could not be read`)
+      return read
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      release()
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, listed.length) }, worker))
-  return result
+}
+
+/** The entries with bodies. In CLI mode (no bodies in the list) each body is read through `reader`. */
+export async function loadBodies(
+  store: ScopeStore,
+  listed: MemoryEntry[],
+  reader: ReturnType<typeof createReader> = createReader(),
+): Promise<MemoryEntry[]> {
+  if (store.hasBodies) return listed
+  return Promise.all(listed.map((e) => reader(store, e.memoryId)))
+}
+
+/** All entries of a scope with bodies. */
+export async function loadEntries(store: ScopeStore, reader?: ReturnType<typeof createReader>): Promise<MemoryEntry[]> {
+  return loadBodies(store, await store.list(), reader)
 }
 
 export function createMemoryCommands(deps: CommandDeps): MemoryCommand[] {
@@ -71,7 +99,8 @@ export function createMemoryCommands(deps: CommandDeps): MemoryCommand[] {
     if (await deps.memoryOff(session)) throw new Error("Memory is off for this agent or session")
     try {
       return await load(await deps.stores(session.location.directory))
-    } catch {
+    } catch (error) {
+      deps.log?.(`stored memory could not be read: ${error instanceof Error ? error.message : String(error)}`)
       throw new Error(UNREADABLE)
     }
   }
@@ -80,7 +109,10 @@ export function createMemoryCommands(deps: CommandDeps): MemoryCommand[] {
     name: "memory-tidy",
     description: "Tidy up memory: drop what is outdated, merge duplicates, fix what has changed",
     execute: async ({ sessionID, delivery }) => {
-      const [user, project] = await prepare(sessionID, (s) => Promise.all([loadEntries(s.user), loadEntries(s.project)]))
+      const [user, project] = await prepare(sessionID, (s) => {
+        const reader = createReader()
+        return Promise.all([loadEntries(s.user, reader), loadEntries(s.project, reader)])
+      })
       if (user.length === 0 && project.length === 0) throw new Error("Memory is empty, nothing to tidy")
       const instructions = tidyInstructions(deps.toolName, deps.maxLength, formatMemory({ user, project }))
       await deps.send({ sessionID, text: `${TIDY_VISIBLE}\n\n${instructions}`, description: TIDY_VISIBLE, delivery })
@@ -92,20 +124,32 @@ export function createMemoryCommands(deps: CommandDeps): MemoryCommand[] {
     description:
       "Move project memory into the project's agent docs; name entries by title or memoryId, comma-separated, or none for all",
     execute: async ({ sessionID, prompt, delivery }) => {
-      const all = await prepare(sessionID, (s) => loadEntries(s.project))
       const names = parseNames(prompt.text, "memory-to-docs")
-      let chosen: MemoryEntry[]
-      if (names.length === 0) {
-        chosen = all.filter((e) => !e.flagged)
-        if (chosen.length === 0) throw new Error("No project memory to move")
-      } else {
-        const { found, missing } = pickEntries(all, names)
-        const held = found.filter((e) => e.flagged)
-        if (held.length > 0) {
-          throw new Error(`Held back by the injection filter, check these first: ${held.map((e) => e.title).join(", ")}`)
+      const loaded = await prepare(sessionID, async (s) => {
+        const reader = createReader()
+        const list = await s.project.list()
+        if (names.length === 0) {
+          const read = await loadBodies(s.project, list.filter((e) => !e.flagged), reader)
+          return { total: list.length, listedFlagged: list.filter((e) => e.flagged), read, missing: [], ambiguous: [] }
         }
-        if (missing.length > 0) throw new Error(`No project memory matches: ${missing.join(", ")}`)
-        chosen = found
+        const { found, missing, ambiguous } = pickEntries(list, names)
+        return { total: list.length, listedFlagged: [], read: await loadBodies(s.project, found, reader), missing, ambiguous }
+      })
+      const held = [...loaded.listedFlagged, ...loaded.read.filter((e) => e.flagged)]
+      const heldBack = () =>
+        new Error(`Held back by the injection filter, check these first: ${held.map((e) => e.title).join(", ")}`)
+      const chosen = loaded.read.filter((e) => !e.flagged)
+      if (names.length === 0) {
+        if (chosen.length === 0) {
+          if (loaded.total > 0) throw heldBack()
+          throw new Error("No project memory to move")
+        }
+      } else {
+        if (held.length > 0) throw heldBack()
+        if (loaded.missing.length > 0) throw new Error(`No project memory matches: ${loaded.missing.join(", ")}`)
+        if (loaded.ambiguous.length > 0) {
+          throw new Error(`Several project entries share the title: ${loaded.ambiguous.join(", ")}; name them by memoryId`)
+        }
       }
       const entries = chosen.map((e) => formatEntry(e, "project")).join("\n\n")
       const instructions = toDocsInstructions(deps.toolName, entries, names.length > 0)
