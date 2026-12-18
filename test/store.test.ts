@@ -172,6 +172,13 @@ describe("CliScopeStore", () => {
     expect((await store.list())[0]!.type).toBe("preference")
   })
 
+  test("bm's NOT_FOUND failure reads as a missing note", async () => {
+    const message = `Command failed: bm tool read x\nError: {"error": "NOT_FOUND", "message": "No note matches 'memory/user/nope.md' in project 't'."}`
+    const { store } = fake(() => new Error(message))
+    expect(await store.read("nope")).toBeUndefined()
+    expect(await store.remove("nope")).toBe(false)
+  })
+
   test("an echoed command line saying not found does not hide a real failure", async () => {
     const argv = "bm tool read memory/user/not found.md --include-frontmatter --json --project t"
     const { store } = fake(() => new Error(`Command failed: ${argv}\nconnection refused: ${"connection refused"}`))
