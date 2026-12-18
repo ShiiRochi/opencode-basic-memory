@@ -173,7 +173,8 @@ export function createMemoryActions(deps: ActionsDeps): (input: unknown, directo
       const found = findRestatement(entries, title, body, store.hasBodies)
       if (found) {
         const updated = await store.rewrite(found.memoryId, change)
-        if (updated) return finish(updated, true)
+        if (!updated) throw new MemoryError(UNREADABLE)
+        return finish(updated, true)
       }
 
       const limit = deps.limits[scope]
