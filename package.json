@@ -1,0 +1,23 @@
+{
+  "name": "opencode-basic-memory",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that puts a Basic Memory index and save rules into every session's system prompt, the way OpenChamber Memory does",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": ["src"],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.5.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.3",
+    "@types/bun": "latest",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,184 @@
+import { readFile, readdir, stat } from "node:fs/promises"
+import path from "node:path"
+import type { MemoryTitle } from "./block.ts"
+import type { Options } from "./options.ts"
+import { run as defaultRun, type Run } from "./scope.ts"
+
+export interface BasicMemoryProject {
+  readonly name: string
+  /** Folder of the project on this machine, when its notes are kept here. */
+  readonly path: string | undefined
+}
+
+type ProjectConfig = string | { path?: unknown; mode?: unknown; local_sync_path?: unknown }
+
+/** The Basic Memory project to read, from the options or Basic Memory's own config.json. */
+export async function resolveProject(options: Options): Promise<BasicMemoryProject> {
+  if (options.projectPath) {
+    return { name: options.project ?? path.basename(options.projectPath), path: options.projectPath }
+  }
+  let config: { default_project?: unknown; projects?: Record<string, ProjectConfig> } = {}
+  try {
+    config = JSON.parse(await readFile(path.join(options.configDir, "config.json"), "utf8"))
+  } catch (error) {
+    if (!options.project) throw new Error(`cannot read Basic Memory config in ${options.configDir}: ${String(error)}`)
+  }
+  const name = options.project ?? (typeof config.default_project === "string" ? config.default_project : undefined)
+  if (!name) throw new Error("no Basic Memory project: set the `project` option or a default project in Basic Memory")
+  const entry = config.projects?.[name]
+  if (typeof entry === "string") return { name, path: entry }
+  if (entry && typeof entry === "object") {
+    const local = entry.mode === undefined || entry.mode === "local"
+    if (local && typeof entry.path === "string") return { name, path: entry.path }
+    if (typeof entry.local_sync_path === "string") return { name, path: entry.local_sync_path }
+  }
+  return { name, path: undefined }
+}
+
+/** Reads the `title` of a note's YAML frontmatter, without a YAML parser. */
+export function frontmatterTitle(text: string): string | undefined {
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
+  if (!match) return undefined
+  const line = /^title:[ \t]*(.*?)[ \t]*$/m.exec(match[1]!)
+  if (!line) return undefined
+  const raw = line[1]!
+  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replace(/''/g, "'") || undefined
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    try {
+      return JSON.parse(raw) || undefined
+    } catch {
+      return raw.slice(1, -1) || undefined
+    }
+  }
+  return raw.replace(/[ \t]+#.*$/, "") || undefined
+}
+
+interface CachedFile {
+  readonly mtimeMs: number
+  readonly title: string
+}
+
+/** Titles of the notes under one folder of a project on disk; files that did not change are not read again. */
+export class FileTitles {
+  private readonly files = new Map<string, CachedFile>()
+
+  async list(projectPath: string, folder: string): Promise<MemoryTitle[]> {
+    const root = path.join(projectPath, folder)
+    const found: MemoryTitle[] = []
+    const walk = async (directory: string): Promise<void> => {
+      let entries
+      try {
+        entries = await readdir(directory, { withFileTypes: true })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && directory === root) return
+        throw error
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue
+        const file = path.join(directory, entry.name)
+        if (entry.isDirectory()) {
+          await walk(file)
+          continue
+        }
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue
+        const info = await stat(file)
+        const cached = this.files.get(file)
+        if (cached && cached.mtimeMs === info.mtimeMs) {
+          found.push({ title: cached.title, updatedAt: info.mtimeMs })
+          continue
+        }
+        const head = (await readFile(file, "utf8")).slice(0, 8192)
+        const title = frontmatterTitle(head) ?? entry.name.replace(/\.md$/i, "")
+        this.files.set(file, { mtimeMs: info.mtimeMs, title })
+        found.push({ title, updatedAt: info.mtimeMs })
+      }
+    }
+    await walk(root)
+    return found
+  }
+}
+
+interface CliNode {
+  readonly type?: unknown
+  readonly title?: unknown
+  readonly name?: unknown
+  readonly updated_at?: unknown
+}
+
+/** Titles from `bm tool find <folder> --name "*.md" --json`, page by page. */
+export async function cliTitles(
+  options: Pick<Options, "bm" | "timeoutMs">,
+  project: string,
+  folder: string,
+  exec: Run = defaultRun,
+): Promise<MemoryTitle[]> {
+  const [command, ...prefix] = options.bm
+  const titles: MemoryTitle[] = []
+  for (let page = 1; page <= 50; page++) {
+    const output = await exec(
+      command!,
+      [...prefix, "tool", "find", folder, "--name", "*.md", "--json", "--page-size", "100", "--page", String(page), "--project", project],
+      { timeout: options.timeoutMs },
+    )
+    const start = output.indexOf("{")
+    const result = JSON.parse(start > 0 ? output.slice(start) : output) as { nodes?: CliNode[]; has_more?: unknown }
+    for (const node of result.nodes ?? []) {
+      if (node.type !== undefined && node.type !== "file") continue
+      const title =
+        typeof node.title === "string" && node.title.trim() !== ""
+          ? node.title
+          : typeof node.name === "string"
+            ? node.name.replace(/\.md$/i, "")
+            : undefined
+      if (!title) continue
+      const updatedAt = typeof node.updated_at === "string" ? Date.parse(node.updated_at) : NaN
+      titles.push({ title, updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0 })
+    }
+    if (result.has_more !== true) break
+  }
+  return titles
+}
+
+/** Keeps CLI results for `ttl` and refreshes them in the background, so a prompt waits for the CLI only once. */
+export class StaleCache<T> {
+  private readonly entries = new Map<string, { at: number; value: T; pending?: Promise<T> }>()
+  private readonly first = new Map<string, Promise<T>>()
+
+  constructor(
+    private readonly ttl: number,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async get(key: string, load: () => Promise<T>): Promise<T> {
+    const entry = this.entries.get(key)
+    if (entry) {
+      if (this.now() - entry.at >= this.ttl && !entry.pending) {
+        entry.pending = load()
+          .then((value) => {
+            this.entries.set(key, { at: this.now(), value })
+            return value
+          })
+          .catch((error) => {
+            entry.pending = undefined
+            throw error
+          })
+        entry.pending.catch(() => {})
+      }
+      return entry.value
+    }
+    const waiting = this.first.get(key)
+    if (waiting) return waiting
+    const loading = load()
+      .then((value) => {
+        this.entries.set(key, { at: this.now(), value })
+        return value
+      })
+      .finally(() => this.first.delete(key))
+    this.first.set(key, loading)
+    return loading
+  }
+
+  invalidate() {
+    this.entries.clear()
+  }
+}
