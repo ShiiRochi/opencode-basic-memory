@@ -33,12 +33,18 @@ test.skipIf(!enabled)(
     const id = projectId(code)
     bm("tool", "write", "--project", "e2e", "--title", "Release branch naming", "--directory", `memory/projects/${id}`, "--content", "release/x.y")
 
+    const previous = process.env.BASIC_MEMORY_CONFIG_DIR
     process.env.BASIC_MEMORY_CONFIG_DIR = configDir
-    for (const source of ["cli", "files"] as const) {
-      const read = await new MemoryReader(parseOptions({ project: "e2e", source, configDir })).read(code)
-      expect(read.errors).toEqual([])
-      expect(read.index.global!.map((t) => t.title)).toEqual(["PR lists: one or two sentences per PR"])
-      expect(read.index.project!.map((t) => t.title)).toEqual(["Release branch naming"])
+    try {
+      for (const source of ["cli", "files"] as const) {
+        const read = await new MemoryReader(parseOptions({ project: "e2e", source, configDir })).read(code)
+        expect(read.errors).toEqual([])
+        expect(read.index.global!.map((t) => t.title)).toEqual(["PR lists: one or two sentences per PR"])
+        expect(read.index.project!.map((t) => t.title)).toEqual(["Release branch naming"])
+      }
+    } finally {
+      if (previous === undefined) delete process.env.BASIC_MEMORY_CONFIG_DIR
+      else process.env.BASIC_MEMORY_CONFIG_DIR = previous
     }
   },
   120_000,

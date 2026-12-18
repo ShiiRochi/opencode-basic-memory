@@ -17,17 +17,28 @@ test("exact title wins regardless of case", () => {
 })
 
 const stored = { title: "Tests run with bun", body: "Run bun test in the repository root before every commit push" }
-// stored tokens: tests run bun test repository root before every commit push
+// stored tokens (10): tests run bun test repository root before every commit push
 
 test("75% of incoming tokens restate an entry; below does not", () => {
-  // all 6 incoming tokens shared -> 1.0
+  // all 9 incoming tokens shared -> 1.0
   expect(findRestatement([stored], "Bun tests", "run test repository root before every commit")).toBe(stored)
-  // incoming: bun tests run test repository root before every + 2 foreign = 10 tokens, 8 shared = 0.8 -> restate
+  // 11 incoming tokens, 9 shared = 0.82 -> restate
   expect(findRestatement([stored], "Bun tests run", "test repository root before every commit alpha beta")).toBe(stored)
-  // 6 of 10 shared = 0.6 -> not a restatement
+  // 10 incoming tokens, 5 shared = 0.5 -> not a restatement
   expect(findRestatement([stored], "Bun tests run", "test repository alpha beta gamma delta epsilon")).toBeUndefined()
-  // 7 of 10 = 0.7 -> not a restatement
+  // 10 incoming tokens, 6 shared = 0.6 -> not a restatement
   expect(findRestatement([stored], "Bun tests run", "test repository root alpha beta gamma delta")).toBeUndefined()
+})
+
+test("exactly 75% restates (the comparison is >=), just below does not", () => {
+  const entry = { title: "alpha bravo", body: "charlie delta" }
+  // incoming zulu alpha bravo charlie: 3 of 4 shared = 0.75
+  expect(findRestatement([entry], "zulu alpha", "bravo charlie")).toBe(entry)
+  // incoming zulu alpha bravo yankee: 2 of 4 = 0.5
+  expect(findRestatement([entry], "zulu alpha", "bravo yankee")).toBeUndefined()
+  // 5 of 7 = 0.714
+  const wide = { title: "alpha bravo charlie", body: "delta echo" }
+  expect(findRestatement([wide], "zulu", "alpha bravo charlie delta echo yankee")).toBeUndefined()
 })
 
 test("under 4 tokens only the exact title matches", () => {
@@ -40,7 +51,8 @@ test("useBodies=false matches exact title only", () => {
 })
 
 test("related: >=40%, at most 3, highest overlap first", () => {
-  // incoming has 10 tokens: alpha bravo charlie delta echo foxtrot golf hotel india juliet
+  // incoming has 10 tokens: alpha bravo charlie delta echo foxtrot golf hotel india juliet.
+  // Shared with incoming (names are loose labels, not the share): e30 3 (0.3), e45 4 (0.4), e50 5, e60 6, e90 9.
   const mk = (title: string, body: string) => ({ title, body })
   const e30 = mk("e30", "alpha bravo charlie zulu yankee")
   const e45 = mk("e45", "alpha bravo charlie delta zulu yankee")
@@ -51,9 +63,18 @@ test("related: >=40%, at most 3, highest overlap first", () => {
   const related = findRelated(entries, "alpha bravo charlie delta echo", "foxtrot golf hotel india juliet")
   expect(related).toEqual([e90, e60, e50])
   expect(related).not.toContain(e30)
-  // 0.4 boundary is inclusive: 4 of 10 shared
+  // 0.4 boundary is inclusive: e40 and e45 share 4 of 10 (e45 only drops out of the top 3)
   const e40 = mk("e40", "alpha bravo charlie delta")
   expect(findRelated([e30, e40], "alpha bravo charlie delta echo", "foxtrot golf hotel india juliet")).toEqual([e40])
+})
+
+test("related: exactly 0.4 counts, just under does not", () => {
+  const four = { title: "alpha bravo", body: "charlie delta" }
+  const three = { title: "alpha bravo", body: "charlie" }
+  // incoming has 10 tokens, so 4 shared = 0.4 and 3 shared = 0.3
+  expect(findRelated([three, four], "alpha bravo charlie delta echo", "foxtrot golf hotel india juliet")).toEqual([four])
+  // 2 of 5 = 0.4 with 5 incoming tokens
+  expect(findRelated([{ title: "alpha bravo", body: "x" }], "alpha bravo", "zulu yankee xray")).toHaveLength(1)
 })
 
 test("related: fewer than 4 tokens finds nothing", () => {
