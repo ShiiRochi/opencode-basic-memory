@@ -24,16 +24,21 @@ function normalize(value: string, project: string | undefined): string {
   return text.replace(/\/+$/, "")
 }
 
-function* strings(input: unknown, depth: number): Generator<string> {
+/** Keys that hold an address; only there is a directory above a memory folder (such as `memory`) an attempt to touch it. */
+const PATH_KEYS = new Set(["path", "directory", "dir", "folder", "identifier", "destination", "destination_path", "permalink", "file_path"])
+
+function* strings(input: unknown, depth: number, key = ""): Generator<{ value: string; pathLike: boolean }> {
   if (typeof input === "string") {
-    yield input
+    yield { value: input, pathLike: PATH_KEYS.has(key) }
     return
   }
   if (depth >= MAX_DEPTH || input === null || typeof input !== "object") return
-  for (const [key, value] of Object.entries(input)) {
+  for (const [name, value] of Object.entries(input)) {
+    // Array items keep the key of the array.
+    const k = Array.isArray(input) ? key : name
     if (typeof value === "string") {
-      if (!TEXT_KEYS.has(key)) yield value
-    } else yield* strings(value, depth + 1)
+      if (!TEXT_KEYS.has(k)) yield { value, pathLike: PATH_KEYS.has(k) }
+    } else yield* strings(value, depth + 1, k)
   }
 }
 
@@ -43,11 +48,11 @@ export function touchesMemory(
   project: string | undefined,
 ): boolean {
   const lowered = folders.map((folder) => folder.toLowerCase())
-  for (const value of strings(input, 0)) {
+  for (const { value, pathLike } of strings(input, 0)) {
     const text = normalize(value, project)
     if (text === "" || text === ".") continue
     // The folder itself, something inside it, or a directory above it (a move or delete of that directory takes the folder along).
-    if (lowered.some((folder) => text === folder || text.startsWith(`${folder}/`) || folder.startsWith(`${text}/`))) return true
+    if (lowered.some((folder) => text === folder || text.startsWith(`${folder}/`) || (pathLike && folder.startsWith(`${text}/`)))) return true
   }
   return false
 }

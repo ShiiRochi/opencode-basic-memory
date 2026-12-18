@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { createMemoryActions, MemoryError, type MemoryStores } from "../src/actions.ts"
-import type { MemoryEntry, ScopeStore } from "../src/store.ts"
+import { mkdtemp, rm } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { FileScopeStore, type MemoryEntry, type ScopeStore } from "../src/store.ts"
 
 class Fake implements ScopeStore {
   entries: MemoryEntry[] = []
@@ -154,6 +157,26 @@ describe("save", () => {
     expect(result.memory.flagged).toBe(true)
     expect(result.memory.path).toBe(`memory/project/${result.memory.memoryId}.md`)
     expect(project.entries).toHaveLength(1)
+  })
+  test("a dot-leading title saved twice is replaced, and list shows one entry (real file store)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "bma-"))
+    try {
+      const real = new FileScopeStore(root, "memory/projects/p", "main")
+      const run = createMemoryActions({
+        stores: async () => ({ user: real, project: real }),
+        limits: { user: 60, project: 60 },
+      })
+      const input = save({ title: ".npmrc stays out of git", body: "never commit the .npmrc file" })
+      const first = (await run(input, "/d")) as any
+      const second = (await run(input, "/d")) as any
+      expect(first.replaced).toBe(false)
+      expect(second.replaced).toBe(true)
+      expect(second.memory.memoryId).toBe(first.memory.memoryId)
+      const listed = (await run({ action: "list", scope: "project" }, "/d")) as any
+      expect(listed.memories).toHaveLength(1)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
   test("an unflagged save carries no path", async () => {
     const { run } = setup()

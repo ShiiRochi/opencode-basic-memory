@@ -64,6 +64,12 @@ describe("touchesMemory", () => {
     expect(touchesMemory({ path: "memoryx" }, folders, "main")).toBe(false)
     for (const empty of ["", ".", "./", "/"]) expect(touchesMemory({ path: empty }, folders, "main")).toBe(false)
   })
+  test("the ancestor check applies to address keys only", () => {
+    expect(touchesMemory({ title: "memory", tags: ["memory"], folder: "notes", content: "x" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ project: "memory", directory: "notes" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ identifier: ["memory"] }, folders, "main")).toBe(true)
+    expect(touchesMemory({ title: "memory/user/x" }, folders, "main")).toBe(true)
+  })
   test("note text under content and text is not an address", () => {
     expect(touchesMemory({ content: "memory/user/x is where it lives" }, folders, "main")).toBe(false)
     expect(touchesMemory({ content: "memory/user/x", title: "t" }, folders, "main")).toBe(false)
@@ -118,6 +124,11 @@ describe("createGuard", () => {
     await expect(run({ tool: "basic-memory_bm_delete", input: { path: "memory", recursive: true } })).rejects.toThrow("`memory` tool")
     await expect(run({ tool: "basic-memory_bm_move", input: { path: "memory", destination: "archive/" } })).rejects.toThrow("`memory` tool")
     await expect(run({ tool: "basic-memory_bm_move", input: { identifier: "memory://main/memory/user/x", destination: "notes/x.md" } })).rejects.toThrow()
+  })
+  test("a bm_write tagged or titled memory goes through", async () => {
+    const { run } = guard()
+    await run({ tool: "basic-memory_bm_write", input: { title: "memory", tags: ["memory"], folder: "notes", content: "x" } })
+    await run({ tool: "basic-memory_bm_write", input: { title: "t", project: "memory", folder: "notes", content: "x" } })
   })
   test("a bm_write body that mentions a memory path goes through", async () => {
     const { run } = guard()

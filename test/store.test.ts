@@ -54,7 +54,7 @@ describe("FileScopeStore", () => {
     expect(list[1]!.updatedAt).toBe(1000)
   })
 
-  test("a title that starts with a dot is listed and replaced by an identical save", async () => {
+  test("a title that starts with a dot is listed (replacement by a second save is tested in actions.test.ts)", async () => {
     const root = await tmp()
     const s = new FileScopeStore(root, "memory/user", "main")
     const e = await s.create({ title: ".npmrc stays out of git", body: "never commit it", type: "fact" })
