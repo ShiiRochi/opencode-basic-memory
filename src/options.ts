@@ -33,11 +33,23 @@ export interface Options {
   readonly excludeAgents: readonly string[]
   /** Also give memory to child sessions, such as subagents. */
   readonly childSessions: boolean
+  /** Register the memory tool and point the session texts at it. Off only for `false`. */
+  readonly tool: boolean
+  /** Name of the memory tool; letters, digits, `_` and `-`, up to 64 characters. */
+  readonly toolName: string
+  /** Most entries in the user scope; `save` of a new entry past this is refused. */
+  readonly maxUserEntries: number
+  /** Most entries in one project scope. */
+  readonly maxProjectEntries: number
+  /** Refuse `bm_*` writes into the memory folders, so entries go through the tool. Off only for `false`. */
+  readonly guardBasicMemoryTools: boolean
 }
 
 const string = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined)
 const number = (value: unknown, fallback: number) =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback
+const cap = (value: unknown, fallback: number) =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback
 const folder = (value: unknown, fallback: string) => (string(value) ?? fallback).replace(/^\/+|\/+$/g, "")
 
 const expandHome = (value: string) => (value === "~" || value.startsWith("~/") ? path.join(os.homedir(), value.slice(1)) : value)
@@ -77,5 +89,10 @@ export function parseOptions(raw: Readonly<Record<string, unknown>> | undefined,
       ? input.excludeAgents.filter((agent): agent is string => typeof agent === "string")
       : [],
     childSessions: input.childSessions === true,
+    tool: input.tool !== false,
+    toolName: typeof input.toolName === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(input.toolName) ? input.toolName : "memory",
+    maxUserEntries: cap(input.maxUserEntries, 60),
+    maxProjectEntries: cap(input.maxProjectEntries, 200),
+    guardBasicMemoryTools: input.guardBasicMemoryTools !== false,
   }
 }

@@ -1,8 +1,12 @@
 import { readFile, readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import type { MemoryTitle } from "./block.ts"
+import { frontmatterTitle, parseNote } from "./note.ts"
 import type { Options } from "./options.ts"
 import { run as defaultRun, type Run } from "./scope.ts"
+import { isFlagged } from "./threats.ts"
+
+export { frontmatterTitle }
 
 export interface BasicMemoryProject {
   readonly name: string
@@ -35,27 +39,10 @@ export async function resolveProject(options: Options): Promise<BasicMemoryProje
   return { name, path: undefined }
 }
 
-/** Reads the `title` of a note's YAML frontmatter, without a YAML parser. */
-export function frontmatterTitle(text: string): string | undefined {
-  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
-  if (!match) return undefined
-  const line = /^title:[ \t]*(.*?)[ \t]*$/m.exec(match[1]!)
-  if (!line) return undefined
-  const raw = line[1]!
-  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replace(/''/g, "'") || undefined
-  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-    try {
-      return JSON.parse(raw) || undefined
-    } catch {
-      return raw.slice(1, -1) || undefined
-    }
-  }
-  return raw.replace(/[ \t]+#.*$/, "") || undefined
-}
-
 interface CachedFile {
   readonly mtimeMs: number
   readonly title: string
+  readonly flagged: boolean
 }
 
 /** Titles of the notes under one folder of a project on disk; files that did not change are not read again. */
@@ -81,16 +68,18 @@ export class FileTitles {
           continue
         }
         if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue
+        const memoryId = path.relative(root, file).split(path.sep).join("/").replace(/\.md$/i, "")
         const info = await stat(file)
         const cached = this.files.get(file)
         if (cached && cached.mtimeMs === info.mtimeMs) {
-          found.push({ title: cached.title, updatedAt: info.mtimeMs })
+          found.push({ title: cached.title, memoryId, updatedAt: info.mtimeMs, flagged: cached.flagged })
           continue
         }
-        const head = (await readFile(file, "utf8")).slice(0, 8192)
-        const title = frontmatterTitle(head) ?? entry.name.replace(/\.md$/i, "")
-        this.files.set(file, { mtimeMs: info.mtimeMs, title })
-        found.push({ title, updatedAt: info.mtimeMs })
+        const text = await readFile(file, "utf8")
+        const title = frontmatterTitle(text.slice(0, 8192)) ?? entry.name.replace(/\.md$/i, "")
+        const flagged = isFlagged(parseNote(text).title ?? title, parseNote(text).body)
+        this.files.set(file, { mtimeMs: info.mtimeMs, title, flagged })
+        found.push({ title, memoryId, updatedAt: info.mtimeMs, flagged })
       }
     }
     await walk(root)
@@ -102,26 +91,40 @@ interface CliNode {
   readonly type?: unknown
   readonly title?: unknown
   readonly name?: unknown
+  readonly file_path?: unknown
+  readonly note_type?: unknown
   readonly updated_at?: unknown
 }
 
-/** Titles from `bm tool find <folder> --name "*.md" --json`, page by page. */
-export async function cliTitles(
+export interface CliNote {
+  readonly title: string
+  readonly filePath: string
+  readonly noteType: string | undefined
+  readonly updatedAt: number
+}
+
+/** The JSON of a `bm` answer; log lines before the first `{` are dropped. */
+export function parseCliJson<T>(output: string): T {
+  const start = output.indexOf("{")
+  return JSON.parse(start > 0 ? output.slice(start) : output) as T
+}
+
+/** Notes from `bm tool find <folder> --name "*.md" --json`, page by page. */
+export async function cliNotes(
   options: Pick<Options, "bm" | "timeoutMs">,
   project: string,
   folder: string,
   exec: Run = defaultRun,
-): Promise<MemoryTitle[]> {
+): Promise<CliNote[]> {
   const [command, ...prefix] = options.bm
-  const titles: MemoryTitle[] = []
+  const notes: CliNote[] = []
   for (let page = 1; page <= 50; page++) {
     const output = await exec(
       command!,
       [...prefix, "tool", "find", folder, "--name", "*.md", "--json", "--page-size", "100", "--page", String(page), "--project", project],
       { timeout: options.timeoutMs },
     )
-    const start = output.indexOf("{")
-    const result = JSON.parse(start > 0 ? output.slice(start) : output) as { nodes?: CliNode[]; has_more?: unknown }
+    const result = parseCliJson<{ nodes?: CliNode[]; has_more?: unknown }>(output)
     for (const node of result.nodes ?? []) {
       if (node.type !== undefined && node.type !== "file") continue
       const title =
@@ -132,17 +135,40 @@ export async function cliTitles(
             : undefined
       if (!title) continue
       const updatedAt = typeof node.updated_at === "string" ? Date.parse(node.updated_at) : NaN
-      titles.push({ title, updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0 })
+      notes.push({
+        title,
+        filePath: typeof node.file_path === "string" ? node.file_path : typeof node.name === "string" ? `${folder}/${node.name}` : "",
+        noteType: typeof node.note_type === "string" ? node.note_type : undefined,
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+      })
     }
     if (result.has_more !== true) break
   }
-  return titles
+  return notes
+}
+
+/** Titles from `bm tool find <folder> --name "*.md" --json`, page by page. */
+export async function cliTitles(
+  options: Pick<Options, "bm" | "timeoutMs">,
+  project: string,
+  folder: string,
+  exec: Run = defaultRun,
+): Promise<MemoryTitle[]> {
+  const prefix = folder + "/"
+  return (await cliNotes(options, project, folder, exec)).map((note) => ({
+    title: note.title,
+    ...(note.filePath.startsWith(prefix) ? { memoryId: note.filePath.slice(prefix.length).replace(/\.md$/i, "") } : {}),
+    updatedAt: note.updatedAt,
+    flagged: isFlagged(note.title, ""),
+  }))
 }
 
 /** Keeps CLI results for `ttl` and refreshes them in the background, so a prompt waits for the CLI only once. */
 export class StaleCache<T> {
   private readonly entries = new Map<string, { at: number; value: T; pending?: Promise<T> }>()
   private readonly first = new Map<string, Promise<T>>()
+  // Bumped by `invalidate`; a load that started before it must not store its (older) result.
+  private generation = 0
 
   constructor(
     private readonly ttl: number,
@@ -153,9 +179,11 @@ export class StaleCache<T> {
     const entry = this.entries.get(key)
     if (entry) {
       if (this.now() - entry.at >= this.ttl && !entry.pending) {
+        const generation = this.generation
         entry.pending = load()
           .then((value) => {
-            this.entries.set(key, { at: this.now(), value })
+            if (generation === this.generation) this.entries.set(key, { at: this.now(), value })
+            else entry.pending = undefined
             return value
           })
           .catch((error) => {
@@ -168,17 +196,22 @@ export class StaleCache<T> {
     }
     const waiting = this.first.get(key)
     if (waiting) return waiting
+    const generation = this.generation
     const loading = load()
       .then((value) => {
-        this.entries.set(key, { at: this.now(), value })
+        if (generation === this.generation) this.entries.set(key, { at: this.now(), value })
         return value
       })
-      .finally(() => this.first.delete(key))
+      .finally(() => {
+        if (this.first.get(key) === loading) this.first.delete(key)
+      })
     this.first.set(key, loading)
     return loading
   }
 
   invalidate() {
     this.entries.clear()
+    this.first.clear()
+    this.generation += 1
   }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { buildCompact, buildFull } from "../src/block.ts"
+import { build, buildCompact, buildFull } from "../src/block.ts"
 import { COMPACT, FULL } from "../src/texts.ts"
 
 const storage = { project: "main", userFolder: "memory/user", projectFolder: "memory/projects/app" }
@@ -81,4 +81,93 @@ test("texts name the project and folders the agent should write to", () => {
     expect(guidance).toContain("memory/user")
     expect(guidance).toContain("memory/projects/app")
   }
+})
+
+describe("tool texts", () => {
+  const index = {
+    global: [
+      { title: "Bad flagged", updatedAt: 9, flagged: true },
+      { title: "Good one", updatedAt: 1 },
+    ],
+    project: [{ title: "Project flagged", updatedAt: 2, flagged: true }],
+  }
+
+  test("full style points at the tool, not bm_*", () => {
+    const text = build("full", index, storage, undefined, "memory").index!
+    expect(text).toContain("memory")
+    expect(text).toContain("save")
+    expect(text).not.toContain("bm_")
+    expect(text).toContain(storage.project)
+    expect(text).toContain(storage.userFolder)
+  })
+
+  test("compact style points at the tool, not bm_*", () => {
+    const entries = build("compact", index, storage, undefined, "memory")
+    expect(entries.rules).toContain("memory")
+    expect(entries.rules).not.toContain("bm_")
+  })
+
+  test("custom tool name is used", () => {
+    expect(build("compact", index, storage, undefined, "notes").rules).toContain("notes")
+  })
+
+  test("omitted line names the list action", () => {
+    const many = { global: Array.from({ length: 400 }, (_, i) => ({ title: `Title number ${i}`, updatedAt: i })), project: [] }
+    for (const style of ["full", "compact"] as const) {
+      const entries = build(style, many, storage, 3000, "memory")
+      const text = entries.index!
+      expect(text).toContain("older titles did not fit")
+      expect(text).toContain("list")
+      expect(text).not.toContain("bm_find")
+    }
+  })
+
+  test("flagged titles are dropped in both styles, with and without the tool", () => {
+    for (const tool of [undefined, "memory"]) {
+      for (const style of ["full", "compact"] as const) {
+        const text = build(style, index, storage, undefined, tool).index!
+        expect(text).toContain("Good one")
+        expect(text).not.toContain("Bad flagged")
+        expect(text).not.toContain("Project flagged")
+      }
+    }
+  })
+
+  test("an index of only flagged titles shows no title, only the held-back line", () => {
+    const all = { global: [{ title: "x", updatedAt: 1, flagged: true }], project: [] }
+    const line = "1 memory note is held back because it reads as instructions; see the server log."
+    expect(build("full", all, storage).index).toBe(`${FULL.guidance(storage)}\n\n${FULL.empty}\n\n${line}`)
+    expect(build("compact", all, storage).index).toBe(`${COMPACT.empty}\n\n${line}`)
+  })
+
+  test("held-back line after the titles, naming the tool's list action", () => {
+    for (const style of ["full", "compact"] as const) {
+      const text = build(style, index, storage, undefined, "notes").index!
+      expect(text.endsWith("2 memory notes are held back because they read as instructions; `notes` list marks them flagged.")).toBe(true)
+      expect(text.indexOf("Good one")).toBeLessThan(text.indexOf("held back"))
+    }
+  })
+
+  test("held-back line without the tool points at the server log; singular wording", () => {
+    for (const style of ["full", "compact"] as const) {
+      const text = build(style, index, storage).index!
+      expect(text.endsWith("2 memory notes are held back because they read as instructions; see the server log.")).toBe(true)
+      const one = build(style, { global: [{ title: "Good", updatedAt: 1 }], project: [{ title: "Bad", updatedAt: 1, flagged: true }] }, storage, undefined, "memory").index!
+      expect(one.endsWith("1 memory note is held back because it reads as instructions; `memory` list marks it flagged.")).toBe(true)
+    }
+  })
+
+  test("no held-back line when nothing is flagged; the line fits inside the limit", () => {
+    for (const style of ["full", "compact"] as const) {
+      const clean = { global: [{ title: "Good", updatedAt: 1 }], project: [] }
+      expect(build(style, clean, storage, undefined, "memory").index).not.toContain("held back")
+      const many = {
+        global: Array.from({ length: 400 }, (_, i) => ({ title: `User note number ${i}`, updatedAt: 1000 - i })),
+        project: [{ title: "Bad", updatedAt: 1, flagged: true }],
+      }
+      const text = build(style, many, storage, 3000, "memory").index!
+      expect(text.length).toBeLessThanOrEqual(3000)
+      expect(text).toContain("1 memory note is held back")
+    }
+  })
 })
