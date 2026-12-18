@@ -1,9 +1,10 @@
 import { readFile, readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import type { MemoryTitle } from "./block.ts"
-import { frontmatterTitle } from "./note.ts"
+import { frontmatterTitle, parseNote } from "./note.ts"
 import type { Options } from "./options.ts"
 import { run as defaultRun, type Run } from "./scope.ts"
+import { isFlagged } from "./threats.ts"
 
 export { frontmatterTitle }
 
@@ -41,6 +42,7 @@ export async function resolveProject(options: Options): Promise<BasicMemoryProje
 interface CachedFile {
   readonly mtimeMs: number
   readonly title: string
+  readonly flagged: boolean
 }
 
 /** Titles of the notes under one folder of a project on disk; files that did not change are not read again. */
@@ -69,13 +71,14 @@ export class FileTitles {
         const info = await stat(file)
         const cached = this.files.get(file)
         if (cached && cached.mtimeMs === info.mtimeMs) {
-          found.push({ title: cached.title, updatedAt: info.mtimeMs })
+          found.push({ title: cached.title, updatedAt: info.mtimeMs, flagged: cached.flagged })
           continue
         }
-        const head = (await readFile(file, "utf8")).slice(0, 8192)
-        const title = frontmatterTitle(head) ?? entry.name.replace(/\.md$/i, "")
-        this.files.set(file, { mtimeMs: info.mtimeMs, title })
-        found.push({ title, updatedAt: info.mtimeMs })
+        const text = await readFile(file, "utf8")
+        const title = frontmatterTitle(text.slice(0, 8192)) ?? entry.name.replace(/\.md$/i, "")
+        const flagged = isFlagged(parseNote(text).title ?? title, parseNote(text).body)
+        this.files.set(file, { mtimeMs: info.mtimeMs, title, flagged })
+        found.push({ title, updatedAt: info.mtimeMs, flagged })
       }
     }
     await walk(root)
@@ -150,7 +153,7 @@ export async function cliTitles(
   folder: string,
   exec: Run = defaultRun,
 ): Promise<MemoryTitle[]> {
-  return (await cliNotes(options, project, folder, exec)).map((note) => ({ title: note.title, updatedAt: note.updatedAt }))
+  return (await cliNotes(options, project, folder, exec)).map((note) => ({ title: note.title, updatedAt: note.updatedAt, flagged: isFlagged(note.title, "") }))
 }
 
 /** Keeps CLI results for `ttl` and refreshes them in the background, so a prompt waits for the CLI only once. */
