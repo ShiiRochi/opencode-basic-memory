@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { buildCompact, buildFull } from "../src/block.ts"
+import { build, buildCompact, buildFull } from "../src/block.ts"
 import { COMPACT, FULL } from "../src/texts.ts"
 
 const storage = { project: "main", userFolder: "memory/user", projectFolder: "memory/projects/app" }
@@ -81,4 +81,61 @@ test("texts name the project and folders the agent should write to", () => {
     expect(guidance).toContain("memory/user")
     expect(guidance).toContain("memory/projects/app")
   }
+})
+
+describe("tool texts", () => {
+  const index = {
+    global: [
+      { title: "Bad flagged", updatedAt: 9, flagged: true },
+      { title: "Good one", updatedAt: 1 },
+    ],
+    project: [{ title: "Project flagged", updatedAt: 2, flagged: true }],
+  }
+
+  test("full style points at the tool, not bm_*", () => {
+    const text = build("full", index, storage, undefined, "memory").index!
+    expect(text).toContain("memory")
+    expect(text).toContain("save")
+    expect(text).not.toContain("bm_")
+    expect(text).toContain(storage.project)
+    expect(text).toContain(storage.userFolder)
+  })
+
+  test("compact style points at the tool, not bm_*", () => {
+    const entries = build("compact", index, storage, undefined, "memory")
+    expect(entries.rules).toContain("memory")
+    expect(entries.rules).not.toContain("bm_")
+  })
+
+  test("custom tool name is used", () => {
+    expect(build("compact", index, storage, undefined, "notes").rules).toContain("notes")
+  })
+
+  test("omitted line names the list action", () => {
+    const many = { global: Array.from({ length: 400 }, (_, i) => ({ title: `Title number ${i}`, updatedAt: i })), project: [] }
+    for (const style of ["full", "compact"] as const) {
+      const entries = build(style, many, storage, 3000, "memory")
+      const text = entries.index!
+      expect(text).toContain("older titles did not fit")
+      expect(text).toContain("list")
+      expect(text).not.toContain("bm_find")
+    }
+  })
+
+  test("flagged titles are dropped in both styles, with and without the tool", () => {
+    for (const tool of [undefined, "memory"]) {
+      for (const style of ["full", "compact"] as const) {
+        const text = build(style, index, storage, undefined, tool).index!
+        expect(text).toContain("Good one")
+        expect(text).not.toContain("Bad flagged")
+        expect(text).not.toContain("Project flagged")
+      }
+    }
+  })
+
+  test("an index of only flagged titles behaves as empty", () => {
+    const all = { global: [{ title: "x", updatedAt: 1, flagged: true }], project: [] }
+    expect(build("full", all, storage).index).toBe(`${FULL.guidance(storage)}\n\n${FULL.empty}`)
+    expect(build("compact", all, storage).index).toBe(COMPACT.empty)
+  })
 })

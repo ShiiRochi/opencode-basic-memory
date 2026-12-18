@@ -1,9 +1,11 @@
-import { COMPACT, FULL, type StorageInfo, type Texts } from "./texts.ts"
+import { COMPACT, FULL, toolTexts, type StorageInfo, type Texts } from "./texts.ts"
 
 export interface MemoryTitle {
   readonly title: string
   /** Last change, in milliseconds. */
   readonly updatedAt: number
+  /** Set when the entry looks like a prompt injection; such titles never reach the index. */
+  readonly flagged?: boolean
 }
 
 export interface MemoryIndex {
@@ -61,27 +63,52 @@ const sections = (index: MemoryIndex, budget: number, texts: Texts, storage: Sto
 
 const truncate = (value: string, max: number) => (value.length <= max ? value : `${value.slice(0, max - 1)}…\n\n(truncated)`)
 
+const unflagged = (index: MemoryIndex): MemoryIndex => ({
+  global: index.global && index.global.filter((entry) => !entry.flagged),
+  project: index.project && index.project.filter((entry) => !entry.flagged),
+})
+
 const isEmpty = (index: MemoryIndex) => (index.global ?? []).length === 0 && (index.project ?? []).length === 0
 const isComplete = (index: MemoryIndex) => index.global !== null && index.project !== null
 
 /** One entry with the rules and the index, as OpenChamber 2.5 writes `openchamber.memory`. */
-export function buildFull(index: MemoryIndex, storage: StorageInfo, max = MAX_LENGTH): Entries {
-  const guidance = FULL.guidance(storage)
+export function buildFull(
+  source: MemoryIndex,
+  storage: StorageInfo,
+  max = MAX_LENGTH,
+  toolName?: string,
+): Entries {
+  const FULL_TEXTS = toolName ? toolTexts("full", toolName) : FULL
+  const index = unflagged(source)
+  const guidance = FULL_TEXTS.guidance(storage)
   if (isEmpty(index)) {
-    return { index: isComplete(index) ? `${guidance}\n\n${FULL.empty}` : guidance, rules: undefined }
+    return { index: isComplete(index) ? `${guidance}\n\n${FULL_TEXTS.empty}` : guidance, rules: undefined }
   }
-  const preamble = [guidance, FULL.titlesIntro].join("\n\n")
-  const body = [preamble, ...sections(index, max - preamble.length, FULL, storage)].join("\n\n")
+  const preamble = [guidance, FULL_TEXTS.titlesIntro].join("\n\n")
+  const body = [preamble, ...sections(index, max - preamble.length, FULL_TEXTS, storage)].join("\n\n")
   return { index: truncate(body, max), rules: undefined }
 }
 
 /** Two entries, as OpenChamber 2.10 writes `openchamber.memory-rules` and `openchamber.memory`. */
-export function buildCompact(index: MemoryIndex, storage: StorageInfo, max = MAX_LENGTH): Entries {
-  const rules = [COMPACT.guidance(storage), COMPACT.titlesIntro].join("\n\n")
-  if (isEmpty(index)) return { index: isComplete(index) ? COMPACT.empty : undefined, rules }
-  return { index: truncate(sections(index, max, COMPACT, storage).join("\n\n"), max), rules }
+export function buildCompact(
+  source: MemoryIndex,
+  storage: StorageInfo,
+  max = MAX_LENGTH,
+  toolName?: string,
+): Entries {
+  const texts = toolName ? toolTexts("compact", toolName) : COMPACT
+  const index = unflagged(source)
+  const rules = [texts.guidance(storage), texts.titlesIntro].join("\n\n")
+  if (isEmpty(index)) return { index: isComplete(index) ? texts.empty : undefined, rules }
+  return { index: truncate(sections(index, max, texts, storage).join("\n\n"), max), rules }
 }
 
-export function build(style: Style, index: MemoryIndex, storage: StorageInfo, max = MAX_LENGTH): Entries {
-  return style === "compact" ? buildCompact(index, storage, max) : buildFull(index, storage, max)
+export function build(
+  style: Style,
+  index: MemoryIndex,
+  storage: StorageInfo,
+  max = MAX_LENGTH,
+  toolName?: string,
+): Entries {
+  return style === "compact" ? buildCompact(index, storage, max, toolName) : buildFull(index, storage, max, toolName)
 }
