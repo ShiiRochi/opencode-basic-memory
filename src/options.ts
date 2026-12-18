@@ -48,6 +48,8 @@ export interface Options {
 const string = (value: unknown) => (typeof value === "string" && value.trim() !== "" ? value.trim() : undefined)
 const number = (value: unknown, fallback: number) =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback
+const cap = (value: unknown, fallback: number) =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback
 const folder = (value: unknown, fallback: string) => (string(value) ?? fallback).replace(/^\/+|\/+$/g, "")
 
 const expandHome = (value: string) => (value === "~" || value.startsWith("~/") ? path.join(os.homedir(), value.slice(1)) : value)
@@ -89,8 +91,8 @@ export function parseOptions(raw: Readonly<Record<string, unknown>> | undefined,
     childSessions: input.childSessions === true,
     tool: input.tool !== false,
     toolName: typeof input.toolName === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(input.toolName) ? input.toolName : "memory",
-    maxUserEntries: number(input.maxUserEntries, 60),
-    maxProjectEntries: number(input.maxProjectEntries, 200),
+    maxUserEntries: cap(input.maxUserEntries, 60),
+    maxProjectEntries: cap(input.maxProjectEntries, 200),
     guardBasicMemoryTools: input.guardBasicMemoryTools !== false,
   }
 }

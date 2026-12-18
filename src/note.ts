@@ -97,6 +97,8 @@ export function fileNameFor(title: string): string {
     .replace(/[\/\\:*?"<>|\u0000-\u001f]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
+    // A leading dot would make a hidden file that `list`, the index and Basic Memory never see.
+    .replace(/^[.\s]+/, "")
   return name || "untitled"
 }
 

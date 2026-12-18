@@ -32,4 +32,13 @@ describe("tool options", () => {
     expect(options.maxUserEntries).toBe(5)
     expect(options.maxProjectEntries).toBe(200)
   })
+
+  test("entry caps must be integers of at least 1", () => {
+    for (const bad of [0, -3, 2.5, Number.NaN]) {
+      const options = parseOptions({ maxUserEntries: bad, maxProjectEntries: bad })
+      expect(options.maxUserEntries).toBe(60)
+      expect(options.maxProjectEntries).toBe(200)
+    }
+    expect(parseOptions({ maxUserEntries: 1 }).maxUserEntries).toBe(1)
+  })
 })

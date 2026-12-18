@@ -54,6 +54,17 @@ describe("FileScopeStore", () => {
     expect(list[1]!.updatedAt).toBe(1000)
   })
 
+  test("a title that starts with a dot is listed and replaced by an identical save", async () => {
+    const root = await tmp()
+    const s = new FileScopeStore(root, "memory/user", "main")
+    const e = await s.create({ title: ".npmrc stays out of git", body: "never commit it", type: "fact" })
+    expect(e.memoryId).toBe("npmrc stays out of git")
+    expect((await s.list()).map((x) => x.title)).toEqual([".npmrc stays out of git"])
+    const dots = await s.create({ title: "..env loader", body: "x", type: "fact" })
+    expect(dots.memoryId).toBe("env loader")
+    expect((await s.create({ title: "...", body: "x", type: "fact" })).memoryId).toBe("untitled")
+  })
+
   test("flagged is computed on every read", async () => {
     const root = await tmp()
     const dir = path.join(root, "memory/user")
@@ -187,6 +198,29 @@ describe("CliScopeStore", () => {
     await expect(gone.store.remove("no such")).rejects.toThrow("timed out")
   })
 
+  test("a shell wrapper's 'command not found' is a failure, not a missing note", async () => {
+    const { store } = fake(() => new Error("Command failed: uvx bm\nbash: bm: command not found"))
+    await expect(store.read("x")).rejects.toThrow("command not found")
+    await expect(store.remove("x")).rejects.toThrow("command not found")
+    expect(await fake(() => new Error("error: no note matches 'x'")).store.read("x")).toBeUndefined()
+  })
+
+  test("concurrent failures each strip their own command line", async () => {
+    const exec: Run = async (_cmd, args) => {
+      const slow = args.some((arg) => arg.includes("no note matches"))
+      await new Promise((r) => setTimeout(r, slow ? 30 : 0))
+      throw new Error(`Command failed: bm ${args.join(" ")}\nconnection refused`)
+    }
+    const store = new CliScopeStore(options, "t", "memory/user", exec)
+    const results = await Promise.allSettled([store.read("no note matches"), store.read("quick")])
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"])
+  })
+
+  test("create without file_path falls back to the sanitised file name", async () => {
+    const { store } = fake(() => JSON.stringify({ action: "created" }))
+    expect((await store.create({ title: "a/b: c", body: "x", type: "fact" })).memoryId).toBe("a b c")
+  })
+
   test("read parses content; not found is undefined, other failures throw", async () => {
     const ok = fake((a) => "log\n" + JSON.stringify({ title: "Use bun for tests", content }))
     expect(await ok.store.read("Use bun for tests")).toMatchObject({ body: "Run bun test.", title: "Use bun for tests" })
@@ -217,7 +251,7 @@ describe("CliScopeStore", () => {
     const a = fake(() => "{}")
     expect(await a.store.remove("x")).toBe(true)
     expect(a.calls[0]!.args).toEqual(["tool", "delete", "--identifier", "memory/user/x.md", "--json", "--project", "t"])
-    expect(await fake(() => new Error("Entity not found")).store.remove("x")).toBe(false)
+    expect(await fake(() => new Error("NOT_FOUND")).store.remove("x")).toBe(false)
     await expect(fake(() => new Error("timeout")).store.remove("x")).rejects.toThrow("timeout")
   })
 

@@ -33,6 +33,8 @@ interface Summary {
   type: MemoryType
   scope: Scope
   flagged?: true
+  /** Where the note lives in the Basic Memory project; given for flagged saves, so the user can check it. */
+  path?: string
 }
 
 function summary(entry: MemoryEntry, scope: Scope): Summary {
@@ -103,8 +105,15 @@ export function createMemoryActions(deps: ActionsDeps): (input: unknown, directo
         } else {
           const lower = title!.toLowerCase()
           found = (await store.list()).find((entry) => entry.title.toLowerCase() === lower)
+          // A listed entry without a body must be read; if that finds nothing, the scope could not be read in full.
+          if (found && !store.hasBodies) {
+            found = await store.read(found.memoryId)
+            if (!found) {
+              failed = true
+              continue
+            }
+          }
         }
-        if (found && !store.hasBodies) found = (await store.read(found.memoryId)) ?? found
       } catch {
         failed = true
         continue
@@ -155,6 +164,7 @@ export function createMemoryActions(deps: ActionsDeps): (input: unknown, directo
           relatedNote?: string
           warning?: string
         } = { saved: true, memory: summary(entry, scope), replaced }
+        if (entry.flagged) result.memory.path = `${store.folder}/${entry.memoryId}.md`
         if (related.length > 0) {
           result.related = related.map((item) => summary(item, scope))
           result.relatedNote = RELATED_NOTE

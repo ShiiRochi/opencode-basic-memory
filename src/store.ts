@@ -22,6 +22,8 @@ export interface ScopeStore {
   /** Identifies the scope folder, for locking. */
   readonly key: string
   readonly hasBodies: boolean
+  /** The folder of the scope inside the Basic Memory project. */
+  readonly folder: string
   /** Newest first. */
   list(): Promise<MemoryEntry[]>
   read(memoryId: string): Promise<MemoryEntry | undefined>
@@ -55,7 +57,7 @@ export class FileScopeStore implements ScopeStore {
 
   constructor(
     projectPath: string,
-    private readonly folder: string,
+    readonly folder: string,
     private readonly projectName: string,
   ) {
     this.root = path.resolve(projectPath, folder)
@@ -180,11 +182,21 @@ export class FileScopeStore implements ScopeStore {
   }
 }
 
+/** A failed `bm` call with the command line it ran, so the echo in its message can be told from bm's own words. */
+class CliCallError extends Error {
+  constructor(
+    readonly cause: unknown,
+    readonly argv: string,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause))
+  }
+}
+
 /** True when the CLI said the note is missing; the echoed command line ("Command failed: <argv>") is not searched. */
-function notFound(error: unknown, argv: string): boolean {
+function notFound(error: unknown): boolean {
   let text = error instanceof Error ? error.message : String(error)
-  if (argv) text = text.split(argv).join("")
-  return /not found|not_found|no note matches|does not exist|no such/i.test(text)
+  if (error instanceof CliCallError && error.argv) text = text.split(error.argv).join("")
+  return /not_found|no note matches|note not found/i.test(text)
 }
 
 /** Memory entries kept as notes in one folder of a Basic Memory project, reached through the `bm` CLI (cloud projects). */
@@ -195,13 +207,11 @@ export class CliScopeStore implements ScopeStore {
   constructor(
     private readonly options: Pick<Options, "bm" | "timeoutMs">,
     private readonly project: string,
-    private readonly folder: string,
+    readonly folder: string,
     private readonly exec: Run = defaultRun,
   ) {
     this.key = `cli:${project}:${folder}`
   }
-
-  private argv = ""
 
   private async call(args: string[]): Promise<string> {
     const [command, ...prefix] = this.options.bm
@@ -209,8 +219,7 @@ export class CliScopeStore implements ScopeStore {
     try {
       return await this.exec(command!, full, { timeout: this.options.timeoutMs })
     } catch (error) {
-      this.argv = [command!, ...full].join(" ")
-      throw error
+      throw new CliCallError(error, [command!, ...full].join(" "))
     }
   }
 
@@ -250,7 +259,7 @@ export class CliScopeStore implements ScopeStore {
     try {
       output = await this.call(["read", file, "--include-frontmatter", "--json"])
     } catch (error) {
-      if (notFound(error, this.argv)) return undefined
+      if (notFound(error)) return undefined
       throw error
     }
     const result = parseCliJson<{ content?: unknown; title?: unknown; updated_at?: unknown }>(output)
@@ -278,7 +287,7 @@ export class CliScopeStore implements ScopeStore {
     const filePath = parseCliJson<{ file_path?: unknown }>(output).file_path
     const prefix = this.folder + "/"
     const memoryId =
-      typeof filePath === "string" && filePath.startsWith(prefix) ? filePath.slice(prefix.length).replace(/\.md$/i, "") : input.title
+      typeof filePath === "string" && filePath.startsWith(prefix) ? filePath.slice(prefix.length).replace(/\.md$/i, "") : fileNameFor(input.title)
     const now = Date.now()
     return {
       memoryId,
@@ -311,7 +320,7 @@ export class CliScopeStore implements ScopeStore {
       await this.call(["delete", "--identifier", file, "--json"])
       return true
     } catch (error) {
-      if (notFound(error, this.argv)) return false
+      if (notFound(error)) return false
       throw error
     }
   }
