@@ -1,6 +1,9 @@
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { editNote, fileNameFor, memoryType, parseNote, renderNote, slugify, type MemoryType } from "./note.ts"
+import type { Options } from "./options.ts"
+import { run as defaultRun, type Run } from "./scope.ts"
+import { cliNotes, parseCliJson } from "./source.ts"
 import { isFlagged } from "./threats.ts"
 
 export type Scope = "user" | "project"
@@ -172,6 +175,127 @@ export class FileScopeStore implements ScopeStore {
       return true
     } catch (error) {
       if (code(error) === "ENOENT" || code(error) === "ENOTDIR") return false
+      throw error
+    }
+  }
+}
+
+function notFound(error: unknown): boolean {
+  return /not found|does not exist|no such/i.test(error instanceof Error ? error.message : String(error))
+}
+
+/** Memory entries kept as notes in one folder of a Basic Memory project, reached through the `bm` CLI (cloud projects). */
+export class CliScopeStore implements ScopeStore {
+  readonly hasBodies = false
+  readonly key: string
+
+  constructor(
+    private readonly options: Pick<Options, "bm" | "timeoutMs">,
+    private readonly project: string,
+    private readonly folder: string,
+    private readonly exec: Run = defaultRun,
+  ) {
+    this.key = `cli:${project}:${folder}`
+  }
+
+  private call(args: string[]): Promise<string> {
+    const [command, ...prefix] = this.options.bm
+    return this.exec(command!, [...prefix, "tool", ...args, "--project", this.project], { timeout: this.options.timeoutMs })
+  }
+
+  /** The note path of a memoryId, or undefined when it would lie outside the scope folder. */
+  private pathOf(memoryId: string): string | undefined {
+    if (memoryId.trim() === "" || memoryId.includes("\\") || memoryId.includes("\0")) return undefined
+    if (memoryId.startsWith("/") || /^[a-zA-Z]:/.test(memoryId)) return undefined
+    if (memoryId.split("/").some((part) => part === ".." || part === "." || part === "")) return undefined
+    return `${this.folder}/${memoryId}.md`
+  }
+
+  private entry(memoryId: string, content: string, fallbackTitle: string, at: number): MemoryEntry {
+    const note = parseNote(content)
+    const title = note.title ?? fallbackTitle
+    return { memoryId, title, body: note.body, type: memoryType(note.type), createdAt: at, updatedAt: at, flagged: isFlagged(title, note.body) }
+  }
+
+  async list(): Promise<MemoryEntry[]> {
+    const prefix = this.folder + "/"
+    const notes = await cliNotes(this.options, this.project, this.folder, this.exec)
+    return notes
+      .filter((note) => note.filePath.startsWith(prefix) && note.filePath.toLowerCase().endsWith(".md"))
+      .map((note) => ({
+        memoryId: note.filePath.slice(prefix.length).replace(/\.md$/i, ""),
+        title: note.title,
+        body: "",
+        type: memoryType(undefined),
+        createdAt: note.updatedAt,
+        updatedAt: note.updatedAt,
+        flagged: isFlagged(note.title, ""),
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  private async content(memoryId: string, file: string): Promise<{ content: string; title: string | undefined } | undefined> {
+    let output: string
+    try {
+      output = await this.call(["read", file, "--include-frontmatter", "--json"])
+    } catch (error) {
+      if (notFound(error)) return undefined
+      throw error
+    }
+    const result = parseCliJson<{ content?: unknown; title?: unknown }>(output)
+    if (typeof result.content !== "string") return undefined
+    return { content: result.content, title: typeof result.title === "string" ? result.title : undefined }
+  }
+
+  async read(memoryId: string): Promise<MemoryEntry | undefined> {
+    const file = this.pathOf(memoryId)
+    if (!file) return undefined
+    const found = await this.content(memoryId, file)
+    if (!found) return undefined
+    return this.entry(memoryId, found.content, found.title ?? memoryId.split("/").pop()!, Date.now())
+  }
+
+  async create(input: { title: string; body: string; type: MemoryType }): Promise<MemoryEntry> {
+    const output = await this.call([
+      "write", "--title", input.title, "--directory", this.folder, "--note-type", input.type, "--content", input.body, "--json",
+    ])
+    const filePath = parseCliJson<{ file_path?: unknown }>(output).file_path
+    const prefix = this.folder + "/"
+    const memoryId =
+      typeof filePath === "string" && filePath.startsWith(prefix) ? filePath.slice(prefix.length).replace(/\.md$/i, "") : input.title
+    const now = Date.now()
+    return {
+      memoryId,
+      title: input.title,
+      body: input.body.trim(),
+      type: input.type,
+      createdAt: now,
+      updatedAt: now,
+      flagged: isFlagged(input.title, input.body),
+    }
+  }
+
+  async rewrite(
+    memoryId: string,
+    change: { title?: string; body?: string; type?: MemoryType },
+  ): Promise<MemoryEntry | undefined> {
+    const file = this.pathOf(memoryId)
+    if (!file) return undefined
+    const found = await this.content(memoryId, file)
+    if (!found) return undefined
+    const text = editNote(found.content, change)
+    await this.call(["write", "--identifier", file, "--overwrite", "--content", text, "--json"])
+    return this.entry(memoryId, text, found.title ?? memoryId.split("/").pop()!, Date.now())
+  }
+
+  async remove(memoryId: string): Promise<boolean> {
+    const file = this.pathOf(memoryId)
+    if (!file) return false
+    try {
+      await this.call(["delete", "--identifier", file, "--json"])
+      return true
+    } catch (error) {
+      if (notFound(error)) return false
       throw error
     }
   }

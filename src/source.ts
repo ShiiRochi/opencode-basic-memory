@@ -87,26 +87,40 @@ interface CliNode {
   readonly type?: unknown
   readonly title?: unknown
   readonly name?: unknown
+  readonly file_path?: unknown
+  readonly note_type?: unknown
   readonly updated_at?: unknown
 }
 
-/** Titles from `bm tool find <folder> --name "*.md" --json`, page by page. */
-export async function cliTitles(
+export interface CliNote {
+  readonly title: string
+  readonly filePath: string
+  readonly noteType: string | undefined
+  readonly updatedAt: number
+}
+
+/** The JSON of a `bm` answer; log lines before the first `{` are dropped. */
+export function parseCliJson<T>(output: string): T {
+  const start = output.indexOf("{")
+  return JSON.parse(start > 0 ? output.slice(start) : output) as T
+}
+
+/** Notes from `bm tool find <folder> --name "*.md" --json`, page by page. */
+export async function cliNotes(
   options: Pick<Options, "bm" | "timeoutMs">,
   project: string,
   folder: string,
   exec: Run = defaultRun,
-): Promise<MemoryTitle[]> {
+): Promise<CliNote[]> {
   const [command, ...prefix] = options.bm
-  const titles: MemoryTitle[] = []
+  const notes: CliNote[] = []
   for (let page = 1; page <= 50; page++) {
     const output = await exec(
       command!,
       [...prefix, "tool", "find", folder, "--name", "*.md", "--json", "--page-size", "100", "--page", String(page), "--project", project],
       { timeout: options.timeoutMs },
     )
-    const start = output.indexOf("{")
-    const result = JSON.parse(start > 0 ? output.slice(start) : output) as { nodes?: CliNode[]; has_more?: unknown }
+    const result = parseCliJson<{ nodes?: CliNode[]; has_more?: unknown }>(output)
     for (const node of result.nodes ?? []) {
       if (node.type !== undefined && node.type !== "file") continue
       const title =
@@ -117,11 +131,26 @@ export async function cliTitles(
             : undefined
       if (!title) continue
       const updatedAt = typeof node.updated_at === "string" ? Date.parse(node.updated_at) : NaN
-      titles.push({ title, updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0 })
+      notes.push({
+        title,
+        filePath: typeof node.file_path === "string" ? node.file_path : typeof node.name === "string" ? `${folder}/${node.name}` : "",
+        noteType: typeof node.note_type === "string" ? node.note_type : undefined,
+        updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+      })
     }
     if (result.has_more !== true) break
   }
-  return titles
+  return notes
+}
+
+/** Titles from `bm tool find <folder> --name "*.md" --json`, page by page. */
+export async function cliTitles(
+  options: Pick<Options, "bm" | "timeoutMs">,
+  project: string,
+  folder: string,
+  exec: Run = defaultRun,
+): Promise<MemoryTitle[]> {
+  return (await cliNotes(options, project, folder, exec)).map((note) => ({ title: note.title, updatedAt: note.updatedAt }))
 }
 
 /** Keeps CLI results for `ttl` and refreshes them in the background, so a prompt waits for the CLI only once. */

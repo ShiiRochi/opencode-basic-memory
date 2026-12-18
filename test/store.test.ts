@@ -2,7 +2,9 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { FileScopeStore, withLock } from "../src/store.ts"
+import { parseOptions } from "../src/options.ts"
+import type { Run } from "../src/scope.ts"
+import { CliScopeStore, FileScopeStore, withLock } from "../src/store.ts"
 
 const temp: string[] = []
 const tmp = async () => {
@@ -134,5 +136,76 @@ describe("withLock", () => {
     })
     await slow
     expect(order).toEqual(["fast", "slow"])
+  })
+})
+
+describe("CliScopeStore", () => {
+  const options = parseOptions({ bm: ["bm"], timeoutMs: 1234 })
+  const content = "---\ntitle: Use bun for tests\ntype: note\ntags:\n- a\npermalink: t/memory/user/use-bun-for-tests\n---\n\nRun bun test."
+  const fake = (answers: (args: string[]) => string | Error) => {
+    const calls: { args: string[]; timeout: number }[] = []
+    const exec: Run = async (_cmd, args, o) => {
+      calls.push({ args: [...args], timeout: o.timeout })
+      const a = answers([...args])
+      if (a instanceof Error) throw a
+      return a
+    }
+    return { calls, store: new CliScopeStore(options, "t", "memory/user", exec) }
+  }
+
+  test("list maps file paths to memoryIds", async () => {
+    const { store, calls } = fake(() =>
+      JSON.stringify({ nodes: [{ type: "file", title: "Use bun for tests", file_path: "memory/user/sub/Use bun for tests.md", note_type: "note", updated_at: "2026-12-18T08:32:37Z" }], has_more: false }),
+    )
+    expect(store.hasBodies).toBe(false)
+    expect(store.key).toBe("cli:t:memory/user")
+    const [e] = await store.list()
+    expect(e).toMatchObject({ memoryId: "sub/Use bun for tests", title: "Use bun for tests", body: "", type: "fact", flagged: false })
+    expect(e!.createdAt).toBe(e!.updatedAt)
+    expect(calls[0]!.timeout).toBe(1234)
+  })
+
+  test("read parses content; not found is undefined, other failures throw", async () => {
+    const ok = fake((a) => "log\n" + JSON.stringify({ title: "Use bun for tests", content }))
+    expect(await ok.store.read("Use bun for tests")).toMatchObject({ body: "Run bun test.", title: "Use bun for tests" })
+    expect(ok.calls[0]!.args).toEqual(["tool", "read", "memory/user/Use bun for tests.md", "--include-frontmatter", "--json", "--project", "t"])
+    expect(await fake(() => new Error("Note not found: x")).store.read("x")).toBeUndefined()
+    await expect(fake(() => new Error("connection refused")).store.read("x")).rejects.toThrow("connection refused")
+  })
+
+  test("create sends write args and uses file_path", async () => {
+    const { store, calls } = fake(() => JSON.stringify({ action: "created", file_path: "memory/user/Use bun.md" }))
+    const e = await store.create({ title: "Use bun", body: "bun test", type: "preference" })
+    expect(calls[0]!.args).toEqual(["tool", "write", "--title", "Use bun", "--directory", "memory/user", "--note-type", "preference", "--content", "bun test", "--json", "--project", "t"])
+    expect(e).toMatchObject({ memoryId: "Use bun", title: "Use bun", body: "bun test", type: "preference", flagged: false })
+  })
+
+  test("rewrite overwrites with content that keeps other keys", async () => {
+    const { store, calls } = fake((a) => (a[1] === "read" ? JSON.stringify({ content }) : JSON.stringify({ action: "updated" })))
+    const e = await store.rewrite("Use bun for tests", { body: "New body" })
+    const write = calls[1]!.args
+    expect(write.slice(0, 5)).toEqual(["tool", "write", "--identifier", "memory/user/Use bun for tests.md", "--overwrite"])
+    const text = write[write.indexOf("--content") + 1]!
+    expect(text).toContain("tags:")
+    expect(text).toContain("New body")
+    expect(e?.body).toBe("New body")
+  })
+
+  test("remove: ok, not found, other failure", async () => {
+    const a = fake(() => "{}")
+    expect(await a.store.remove("x")).toBe(true)
+    expect(a.calls[0]!.args).toEqual(["tool", "delete", "--identifier", "memory/user/x.md", "--json", "--project", "t"])
+    expect(await fake(() => new Error("Entity not found")).store.remove("x")).toBe(false)
+    await expect(fake(() => new Error("timeout")).store.remove("x")).rejects.toThrow("timeout")
+  })
+
+  test("unsafe memoryIds make no call", async () => {
+    const { store, calls } = fake(() => "{}")
+    for (const id of ["../x", "a/../../x", "/etc/passwd", ""]) {
+      expect(await store.read(id)).toBeUndefined()
+      expect(await store.rewrite(id, { body: "b" })).toBeUndefined()
+      expect(await store.remove(id)).toBe(false)
+    }
+    expect(calls).toEqual([])
   })
 })

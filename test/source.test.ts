@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { parseOptions } from "../src/options.ts"
-import { cliTitles, FileTitles, frontmatterTitle, resolveProject, StaleCache } from "../src/source.ts"
+import { cliNotes, cliTitles, FileTitles, frontmatterTitle, resolveProject, StaleCache } from "../src/source.ts"
 
 const temp: string[] = []
 const tmp = async () => {
@@ -128,6 +128,17 @@ describe("cliTitles", () => {
       "--page-size", "100", "--page", "1", "--project", "main",
     ])
     expect(calls[1]![11]).toBe("2")
+  })
+})
+
+describe("cliNotes", () => {
+  test("maps file_path and note_type", async () => {
+    const notes = await cliNotes(parseOptions({ bm: ["bm"] }), "t", "memory/user", async () =>
+      JSON.stringify({ nodes: [{ type: "file", name: "Use bun for tests.md", file_path: "memory/user/Use bun for tests.md", title: "Use bun for tests", note_type: "note", updated_at: "2026-12-18T08:32:37Z" }], has_more: false }),
+    )
+    expect(notes).toEqual([
+      { title: "Use bun for tests", filePath: "memory/user/Use bun for tests.md", noteType: "note", updatedAt: Date.parse("2026-12-18T08:32:37Z") },
+    ])
   })
 })
 
