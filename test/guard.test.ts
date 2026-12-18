@@ -38,6 +38,38 @@ describe("touchesMemory", () => {
     expect(touchesMemory({ identifier: "/Memory/User/x.md" }, folders, undefined)).toBe(true)
     expect(touchesMemory({ identifier: "main/memory/user/x" }, folders, undefined)).toBe(false)
   })
+  test("memory:// URLs, backslashes, doubled slashes, ./ and .. reduce to the same path", () => {
+    for (const form of [
+      "memory://memory/user/x",
+      "memory://main/memory/user/x",
+      "./memory/user/x",
+      "memory//user/x",
+      "memory\\user\\x",
+      "notes/../memory/user/x",
+      "main/./memory//user/x.md",
+      "MEMORY://Main/Memory/User/x",
+      "memory/user/",
+    ]) {
+      expect(touchesMemory({ identifier: form }, folders, "main")).toBe(true)
+    }
+    expect(touchesMemory({ identifier: "memory/user/../../notes/x" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ identifier: "memory://notes/x" }, folders, "main")).toBe(false)
+  })
+  test("a directory above a memory folder is touched, siblings and look-alikes are not", () => {
+    expect(touchesMemory({ path: "memory", recursive: true }, folders, "main")).toBe(true)
+    expect(touchesMemory({ path: "memory/", destination: "archive/" }, folders, "main")).toBe(true)
+    expect(touchesMemory({ path: "main/memory" }, folders, "main")).toBe(true)
+    expect(touchesMemory({ path: "memory/other" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ path: "mem" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ path: "memoryx" }, folders, "main")).toBe(false)
+    for (const empty of ["", ".", "./", "/"]) expect(touchesMemory({ path: empty }, folders, "main")).toBe(false)
+  })
+  test("note text under content and text is not an address", () => {
+    expect(touchesMemory({ content: "memory/user/x is where it lives" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ content: "memory/user/x", title: "t" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ text: "memory/user", directory: "notes" }, folders, "main")).toBe(false)
+    expect(touchesMemory({ content: "memory/user", directory: "memory/user" }, folders, "main")).toBe(true)
+  })
   test("prefix must be a path segment", () => {
     expect(touchesMemory({ directory: "memory/users" }, folders, "main")).toBe(false)
     expect(touchesMemory({ directory: "notes" }, folders, "main")).toBe(false)
@@ -80,6 +112,16 @@ describe("createGuard", () => {
     await g.run({ tool: "basic-memory_bm_read", input: { identifier: "memory/user/x.md" } })
     await g.run({ tool: "my_bm_writer", input: { directory: "memory/user" } })
     expect(g.calls()).toBe(1)
+  })
+  test("refuses a recursive delete and a move of the memory directory", async () => {
+    const { run } = guard()
+    await expect(run({ tool: "basic-memory_bm_delete", input: { path: "memory", recursive: true } })).rejects.toThrow("`memory` tool")
+    await expect(run({ tool: "basic-memory_bm_move", input: { path: "memory", destination: "archive/" } })).rejects.toThrow("`memory` tool")
+    await expect(run({ tool: "basic-memory_bm_move", input: { identifier: "memory://main/memory/user/x", destination: "notes/x.md" } })).rejects.toThrow()
+  })
+  test("a bm_write body that mentions a memory path goes through", async () => {
+    const { run } = guard()
+    await run({ tool: "basic-memory_bm_write", input: { directory: "notes", title: "t", content: "memory/user/x is the file" } })
   })
   test("unresolved project still guards plain paths", async () => {
     const { run } = guard(undefined)
