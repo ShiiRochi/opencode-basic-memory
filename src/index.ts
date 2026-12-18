@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import { createMemoryActions } from "./actions.ts"
 import { build, type MemoryIndex } from "./block.ts"
+import { createMemoryCommands } from "./commands.ts"
 import { createGuard } from "./guard.ts"
 import { MemoryReader } from "./memory.ts"
 import { parseOptions, type Options } from "./options.ts"
@@ -54,6 +55,23 @@ export function isMemoryOff(session: { parentID?: string }, agent: string | unde
   return options.excludeAgents.length > 0 && options.excludeAgents.includes(agent ?? "")
 }
 
+/**
+ * Whether memory is off for a session. The agent (the session's own, else the first listed, the default one)
+ * is only looked up when some agent is excluded, and not for a child session that is off anyway.
+ */
+export async function memoryOffFor(
+  ctx: Context,
+  options: Options,
+  session: { parentID?: string; agent?: string },
+): Promise<boolean> {
+  const childOff = session.parentID !== undefined && !options.childSessions
+  let agent: string | undefined
+  if (options.excludeAgents.length > 0 && !childOff) {
+    agent = session.agent ?? (await ctx.agent.list()).data[0]?.id
+  }
+  return isMemoryOff(session, agent, options)
+}
+
 export function createSync(ctx: Context, reader: MemoryReader, options: Options) {
   // What this plugin last wrote per session, so an unchanged index is not written again.
   const written = new Map<string, { index?: string; rules?: string }>()
@@ -82,22 +100,12 @@ export function createSync(ctx: Context, reader: MemoryReader, options: Options)
     else await ctx.session.instructions.entry.put({ sessionID, key, value })
   }
 
-  const agentOf = async (session: { agent?: string }) => {
-    if (session.agent !== undefined) return session.agent
-    // A session without its own agent runs the default one, which comes first.
-    const agents = await ctx.agent.list()
-    return agents.data[0]?.id
-  }
-
   return async function sync(sessionID: SessionID): Promise<void> {
     try {
       const session = await ctx.session.get({ sessionID })
       const last = written.get(sessionID) ?? {}
       let next: { index?: string; rules?: string } = {}
-      // The agent is only looked up when some agent is excluded, and not for a child session that is off anyway.
-      const childOff = session.parentID !== undefined && !options.childSessions
-      const agent = options.excludeAgents.length > 0 && !childOff ? await agentOf(session) : undefined
-      if (!isMemoryOff(session, agent, options)) {
+      if (!(await memoryOffFor(ctx, options, session))) {
         const memory = await reader.read(session.location.directory)
         for (const error of memory.errors) log(`could not read memory for ${sessionID}: ${error}`)
         // Nothing could be read at all: leave whatever the session already has.
@@ -168,6 +176,31 @@ export default {
         )
       } catch (error) {
         log(`memory tool not registered: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      try {
+        const commands = createMemoryCommands({
+          toolName: options.toolName,
+          maxLength: options.maxLength,
+          session: (sessionID) => ctx.session.get({ sessionID: sessionID as SessionID }),
+          memoryOff: (session) => memoryOffFor(ctx, options, session),
+          stores: (directory) => reader.stores(directory),
+          send: async ({ sessionID, text, description, delivery }) => {
+            await ctx.session.synthetic({ sessionID: sessionID as SessionID, text, description, delivery })
+          },
+        })
+        registrations.push(
+          await ctx.command.transform((editor) =>
+            commands.forEach((command) =>
+              editor.add({
+                name: command.name,
+                description: command.description,
+                execute: (input) => command.execute({ sessionID: input.sessionID, prompt: input.prompt, delivery: input.delivery }),
+              }),
+            ),
+          ),
+        )
+      } catch (error) {
+        log(`memory commands not registered: ${error instanceof Error ? error.message : String(error)}`)
       }
       if (options.guardBasicMemoryTools) {
         try {

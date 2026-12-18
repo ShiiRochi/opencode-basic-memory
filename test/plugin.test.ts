@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import plugin, { INDEX_KEY, RULES_KEY } from "../src/index.ts"
 import { projectId } from "../src/scope.ts"
+import { TIDY_VISIBLE } from "../src/tidy.ts"
 
 const temp: string[] = []
 afterAll(async () => {
@@ -32,7 +33,10 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
   const listeners: Array<(event: unknown) => void> = []
   const tools: Array<{ name: string; description: string; input: unknown; execute: (input: unknown, context: unknown) => Promise<{ content?: unknown }> }> = []
   const toolHooks: Array<{ name: string; callback: (event: { tool: string; input: unknown }) => Promise<void> | void }> = []
+  const commands: Array<{ name: string; description: string; execute: (input: unknown) => Promise<void> }> = []
+  const synthetic: Array<{ sessionID: string; text: string; description?: string; delivery?: string; resume?: unknown }> = []
   const disposed: string[] = []
+  let agentListCalls = 0
   let getFails = false
   const failing = new Set<string>()
   const ctx = {
@@ -42,6 +46,7 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
         if (getFails) throw new Error("session store unavailable")
         return sessions[sessionID]!
       },
+      synthetic: async (input: (typeof synthetic)[number]) => void synthetic.push(input),
       hook: async (name: string, callback: (event: { sessionID: string }) => Promise<void>) => {
         hooks.set(name, callback)
         return { dispose: async () => {} }
@@ -59,7 +64,19 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
         },
       },
     },
-    agent: { list: async () => ({ data: [{ id: "build" }, { id: "plan" }] }) },
+    agent: {
+      list: async () => {
+        agentListCalls++
+        return { data: [{ id: "build" }, { id: "plan" }] }
+      },
+    },
+    command: {
+      transform: async (callback: (editor: { add: (command: (typeof commands)[number]) => void }) => void) => {
+        if (failing.has("command")) throw new Error("command name taken")
+        callback({ add: (command) => commands.push(command) })
+        return { dispose: async () => void disposed.push("command") }
+      },
+    },
     tool: {
       transform: async (callback: (editor: { add: (tool: (typeof tools)[number]) => void }) => void) => {
         if (failing.has("transform")) throw new Error("tool name taken")
@@ -103,11 +120,14 @@ function fakeContext(options: Record<string, unknown>, sessions: Record<string, 
     tools,
     toolHooks,
     disposed,
+    commands,
+    synthetic,
+    agentListCalls: () => agentListCalls,
     /** Runs the registered memory tool as a call from `sessionID` with `agent`. */
     call: (input: unknown, sessionID: string, agent = "build") =>
       tools[0]!.execute(input, { sessionID, agent, messageID: "m1", id: "c1" }),
     failGet: () => (getFails = true),
-    failRegistration: (which: "transform" | "hook") => void failing.add(which),
+    failRegistration: (which: "transform" | "hook" | "command") => void failing.add(which),
   }
 }
 
@@ -232,7 +252,7 @@ describe("plugin", () => {
     expect(index).toContain("The memory tool")
     expect(index).not.toContain("bm_write")
     await cleanup?.()
-    expect(fake.disposed.sort()).toEqual(["hook:execute.before", "transform"])
+    expect(fake.disposed.sort()).toEqual(["command", "hook:execute.before", "transform"])
   })
 
   test("tool: false registers neither and the texts point at bm_write", async () => {
@@ -322,7 +342,7 @@ describe("plugin", () => {
     await fake.prompt("s1")
     expect(fake.entries.get(`s1/${INDEX_KEY}`) as string).toContain("Release branch naming")
     await cleanup?.()
-    expect(fake.disposed).toEqual(["hook:execute.before"])
+    expect(fake.disposed.sort()).toEqual(["command", "hook:execute.before"])
   })
 
   test("a rejected guard registration is logged; the tool and the index stay", async () => {
@@ -343,7 +363,7 @@ describe("plugin", () => {
     await fake.prompt("s1")
     expect(fake.entries.has(`s1/${INDEX_KEY}`)).toBe(true)
     await cleanup?.()
-    expect(fake.disposed).toEqual(["transform"])
+    expect(fake.disposed.sort()).toEqual(["command", "transform"])
   })
 
   test("a child session that is off does not look up agents", async () => {
@@ -373,6 +393,60 @@ describe("plugin", () => {
     })
     const cleanup = await plugin.setup(fake.ctx)
     await cleanup?.()
-    expect(fake.disposed.sort()).toEqual(["hook:execute.before", "transform"])
+    expect(fake.disposed.sort()).toEqual(["command", "hook:execute.before", "transform"])
   })
+  test("default options register both memory commands; memory-tidy sends the entries into the session", async () => {
+    const { notes, code } = await fixture()
+    const fake = fakeContext({ projectPath: notes }, { s1: { id: "s1", location: { directory: code } } })
+    await plugin.setup(fake.ctx)
+    expect(fake.commands.map((command) => command.name)).toEqual(["memory-tidy", "memory-to-docs"])
+    await fake.commands[0]!.execute({ sessionID: "s1", prompt: { text: "/memory-tidy" }, delivery: "queue" })
+    expect(fake.synthetic).toHaveLength(1)
+    const sent = fake.synthetic[0]!
+    expect(sent.sessionID).toBe("s1")
+    expect(sent.description).toBe(TIDY_VISIBLE)
+    expect(sent.delivery).toBe("queue")
+    expect("resume" in sent).toBe(false)
+    expect(sent.text).toStartWith(`${TIDY_VISIBLE}\n\n`)
+    expect(sent.text).toContain("#### PR lists: one or two sentences per PR")
+    expect(sent.text).toContain("#### Release branch naming")
+  })
+
+  test("tool: false registers no commands", async () => {
+    const { notes } = await fixture()
+    const fake = fakeContext({ projectPath: notes, tool: false }, {})
+    await plugin.setup(fake.ctx)
+    expect(fake.commands).toEqual([])
+  })
+
+  test("a rejected command registration is logged and the index is still written", async () => {
+    const { notes, code } = await fixture()
+    const fake = fakeContext({ projectPath: notes }, { s1: { id: "s1", location: { directory: code } } })
+    fake.failRegistration("command")
+    const warn = console.warn
+    const logged: string[] = []
+    console.warn = (...args: unknown[]) => void logged.push(args.join(" "))
+    try {
+      await plugin.setup(fake.ctx)
+      await fake.prompt("s1")
+    } finally {
+      console.warn = warn
+    }
+    expect(logged.some((line) => line.includes("memory commands not registered: command name taken"))).toBe(true)
+    expect(fake.commands).toEqual([])
+    expect(fake.entries.has(`s1/${INDEX_KEY}`)).toBe(true)
+  })
+
+  test("a memory command refuses a child session without looking up agents", async () => {
+    const { notes, code } = await fixture()
+    const sessions = { child: { id: "child", parentID: "s1", location: { directory: code } } }
+    const fake = fakeContext({ projectPath: notes, excludeAgents: ["plan"] }, sessions)
+    await plugin.setup(fake.ctx)
+    await expect(
+      fake.commands[0]!.execute({ sessionID: "child", prompt: { text: "/memory-tidy" }, delivery: "steer" }),
+    ).rejects.toThrow("Memory is off for this agent or session")
+    expect(fake.agentListCalls()).toBe(0)
+    expect(fake.synthetic).toEqual([])
+  })
+
 })
