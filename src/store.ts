@@ -184,7 +184,7 @@ export class FileScopeStore implements ScopeStore {
 function notFound(error: unknown, argv: string): boolean {
   let text = error instanceof Error ? error.message : String(error)
   if (argv) text = text.split(argv).join("")
-  return /not found|does not exist|no such/i.test(text)
+  return /not found|not_found|no note matches|does not exist|no such/i.test(text)
 }
 
 /** Memory entries kept as notes in one folder of a Basic Memory project, reached through the `bm` CLI (cloud projects). */

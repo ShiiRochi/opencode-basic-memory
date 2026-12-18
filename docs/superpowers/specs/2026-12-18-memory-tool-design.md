@@ -118,7 +118,7 @@
 - Хук `ctx.tool.hook("execute.before")` смотрит на инструменты, чьё имя оканчивается на `bm_write`, `bm_edit`, `bm_move`, `bm_delete` (OpenCode добавляет префикс сервера, например `basic-memory_bm_write`).
 - Вызов блокируется, если любая строка во входе (`directory`, `identifier`, `destination` и т.п.) после снятия префикса `<проект>/` начинается с `userFolder` или `projectsFolder`. Ошибка: «Memory notes are written with the `memory` tool, which checks limits and duplicates; use it instead».
 - Настройка `guardBasicMemoryTools`, по умолчанию `true`.
-- **Не проверено:** отклоняет ли исключение в `execute.before` сам вызов. Первый шаг реализации — проверить это на OpenCode 2.6. Если нет, защита остаётся только в тексте правил, а в README об этом сказано.
+- Исключение в `execute.before` валит только этот вызов инструмента. Проверено в `@opencode/plugin` 2.6.3, `dist/promise/adapter.js` (комментарий около строки 194: «Only execute.before may reject a call»).
 
 ### Настройки (новые)
 
