@@ -180,8 +180,11 @@ export class FileScopeStore implements ScopeStore {
   }
 }
 
-function notFound(error: unknown): boolean {
-  return /not found|does not exist|no such/i.test(error instanceof Error ? error.message : String(error))
+/** True when the CLI said the note is missing; the echoed command line ("Command failed: <argv>") is not searched. */
+function notFound(error: unknown, argv: string): boolean {
+  let text = error instanceof Error ? error.message : String(error)
+  if (argv) text = text.split(argv).join("")
+  return /not found|does not exist|no such/i.test(text)
 }
 
 /** Memory entries kept as notes in one folder of a Basic Memory project, reached through the `bm` CLI (cloud projects). */
@@ -198,9 +201,17 @@ export class CliScopeStore implements ScopeStore {
     this.key = `cli:${project}:${folder}`
   }
 
-  private call(args: string[]): Promise<string> {
+  private argv = ""
+
+  private async call(args: string[]): Promise<string> {
     const [command, ...prefix] = this.options.bm
-    return this.exec(command!, [...prefix, "tool", ...args, "--project", this.project], { timeout: this.options.timeoutMs })
+    const full = [...prefix, "tool", ...args, "--project", this.project]
+    try {
+      return await this.exec(command!, full, { timeout: this.options.timeoutMs })
+    } catch (error) {
+      this.argv = [command!, ...full].join(" ")
+      throw error
+    }
   }
 
   /** The note path of a memoryId, or undefined when it would lie outside the scope folder. */
@@ -226,7 +237,7 @@ export class CliScopeStore implements ScopeStore {
         memoryId: note.filePath.slice(prefix.length).replace(/\.md$/i, ""),
         title: note.title,
         body: "",
-        type: memoryType(undefined),
+        type: memoryType(note.noteType),
         createdAt: note.updatedAt,
         updatedAt: note.updatedAt,
         flagged: isFlagged(note.title, ""),
@@ -234,17 +245,22 @@ export class CliScopeStore implements ScopeStore {
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
-  private async content(memoryId: string, file: string): Promise<{ content: string; title: string | undefined } | undefined> {
+  private async content(memoryId: string, file: string): Promise<{ content: string; title: string | undefined; at: number } | undefined> {
     let output: string
     try {
       output = await this.call(["read", file, "--include-frontmatter", "--json"])
     } catch (error) {
-      if (notFound(error)) return undefined
+      if (notFound(error, this.argv)) return undefined
       throw error
     }
-    const result = parseCliJson<{ content?: unknown; title?: unknown }>(output)
+    const result = parseCliJson<{ content?: unknown; title?: unknown; updated_at?: unknown }>(output)
     if (typeof result.content !== "string") return undefined
-    return { content: result.content, title: typeof result.title === "string" ? result.title : undefined }
+    const at = typeof result.updated_at === "string" ? Date.parse(result.updated_at) : NaN
+    return {
+      content: result.content,
+      title: typeof result.title === "string" ? result.title : undefined,
+      at: Number.isFinite(at) ? at : Date.now(),
+    }
   }
 
   async read(memoryId: string): Promise<MemoryEntry | undefined> {
@@ -252,7 +268,7 @@ export class CliScopeStore implements ScopeStore {
     if (!file) return undefined
     const found = await this.content(memoryId, file)
     if (!found) return undefined
-    return this.entry(memoryId, found.content, found.title ?? memoryId.split("/").pop()!, Date.now())
+    return this.entry(memoryId, found.content, found.title ?? memoryId.split("/").pop()!, found.at)
   }
 
   async create(input: { title: string; body: string; type: MemoryType }): Promise<MemoryEntry> {
@@ -295,7 +311,7 @@ export class CliScopeStore implements ScopeStore {
       await this.call(["delete", "--identifier", file, "--json"])
       return true
     } catch (error) {
-      if (notFound(error)) return false
+      if (notFound(error, this.argv)) return false
       throw error
     }
   }

@@ -165,6 +165,21 @@ describe("CliScopeStore", () => {
     expect(calls[0]!.timeout).toBe(1234)
   })
 
+  test("list keeps a known note_type", async () => {
+    const { store } = fake(() =>
+      JSON.stringify({ nodes: [{ type: "file", title: "P", file_path: "memory/user/P.md", note_type: "preference" }], has_more: false }),
+    )
+    expect((await store.list())[0]!.type).toBe("preference")
+  })
+
+  test("an echoed command line saying not found does not hide a real failure", async () => {
+    const argv = "bm tool read memory/user/not found.md --include-frontmatter --json --project t"
+    const { store } = fake(() => new Error(`Command failed: ${argv}\nconnection refused: ${"connection refused"}`))
+    await expect(store.read("not found")).rejects.toThrow("connection refused")
+    const gone = fake(() => new Error(`Command failed: bm tool delete --identifier memory/user/no such.md --json --project t: timed out`))
+    await expect(gone.store.remove("no such")).rejects.toThrow("timed out")
+  })
+
   test("read parses content; not found is undefined, other failures throw", async () => {
     const ok = fake((a) => "log\n" + JSON.stringify({ title: "Use bun for tests", content }))
     expect(await ok.store.read("Use bun for tests")).toMatchObject({ body: "Run bun test.", title: "Use bun for tests" })
