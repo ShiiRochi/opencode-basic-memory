@@ -1,8 +1,11 @@
 import { readFile, readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import type { MemoryTitle } from "./block.ts"
+import { frontmatterTitle } from "./note.ts"
 import type { Options } from "./options.ts"
 import { run as defaultRun, type Run } from "./scope.ts"
+
+export { frontmatterTitle }
 
 export interface BasicMemoryProject {
   readonly name: string
@@ -33,24 +36,6 @@ export async function resolveProject(options: Options): Promise<BasicMemoryProje
     if (typeof entry.local_sync_path === "string") return { name, path: entry.local_sync_path }
   }
   return { name, path: undefined }
-}
-
-/** Reads the `title` of a note's YAML frontmatter, without a YAML parser. */
-export function frontmatterTitle(text: string): string | undefined {
-  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
-  if (!match) return undefined
-  const line = /^title:[ \t]*(.*?)[ \t]*$/m.exec(match[1]!)
-  if (!line) return undefined
-  const raw = line[1]!
-  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1).replace(/''/g, "'") || undefined
-  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-    try {
-      return JSON.parse(raw) || undefined
-    } catch {
-      return raw.slice(1, -1) || undefined
-    }
-  }
-  return raw.replace(/[ \t]+#.*$/, "") || undefined
 }
 
 interface CachedFile {
